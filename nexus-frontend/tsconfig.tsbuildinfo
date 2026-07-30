@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/main.tsx","./src/setupTests.ts","./src/vite-env.d.ts","./src/components/ErrorBoundary.test.tsx","./src/components/ErrorBoundary.tsx","./src/context/AuthContext.tsx","./src/pages/CuratorStudio.tsx","./src/pages/Dashboard.tsx","./src/pages/Editor.tsx","./src/pages/Insights.tsx","./src/pages/Login.tsx","./src/pages/Settings.tsx"],"version":"5.9.3"}

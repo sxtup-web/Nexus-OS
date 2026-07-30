@@ -1,0 +1,173 @@
+version: '3.8'
+
+networks:
+  factory_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+volumes:
+  nexus_db_data:
+  nexus_redis_data:
+  nexus_test_db_data:
+  nexus_test_redis_data:
+
+services:
+  nexus-postgres:
+    image: postgres:15-alpine
+    container_name: nexus-postgres
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - nexus_db_data:/var/lib/postgresql/data
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.50
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+
+  nexus-redis:
+    image: redis:7-alpine
+    container_name: nexus-redis
+    restart: unless-stopped
+    volumes:
+      - nexus_redis_data:/data
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.60
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    logging: *default-logging
+
+  nexus-postgres-test:
+    image: postgres:15-alpine
+    container_name: nexus-postgres-test
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=nexus_test
+      - POSTGRES_PASSWORD=nexus_test
+      - POSTGRES_DB=nexus_test
+    volumes:
+      - nexus_test_db_data:/var/lib/postgresql/data
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.51
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexus_test -d nexus_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+
+  nexus-redis-test:
+    image: redis:7-alpine
+    container_name: nexus-redis-test
+    restart: unless-stopped
+    volumes:
+      - nexus_test_redis_data:/data
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.61
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    logging: *default-logging
+
+  nexus-backend:
+    build: ./nexus-backend
+    container_name: nexus-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - SHARED_DIR=/shared
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${SHARED_DIR:-./shared}:/shared
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.70
+    ports:
+      - "${PORT:-4000}:${PORT:-4000}"
+    depends_on:
+      nexus-postgres:
+        condition: service_healthy
+      nexus-redis:
+        condition: service_healthy
+    logging: *default-logging
+
+  worker:
+    build: ./worker
+    container_name: worker
+    restart: no
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ${SHARED_DIR:-./shared}:/shared
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.20
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging: *default-logging
+
+  prep:
+    build: ./prep
+    container_name: prep
+    restart: no
+    env_file:
+      - .env
+    ports:
+      - "8001:8001"
+    volumes:
+      - ${SHARED_DIR:-./shared}:/shared
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.30
+    logging: *default-logging
+
+  brain:
+    build: ./brain
+    container_name: brain
+    restart: no
+    ports:
+      - "8002:8002"
+    environment:
+      - OLLAMA_URL=http://host.docker.internal:11434/api/chat
+      - OLLAMA_MODEL=qwen2.5:1.5b
+      - OLLAMA_TIMEOUT=120
+    volumes:
+      - ${SHARED_DIR:-./shared}:/shared
+    networks:
+      factory_net:
+        ipv4_address: 172.20.0.40
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging: *default-logging

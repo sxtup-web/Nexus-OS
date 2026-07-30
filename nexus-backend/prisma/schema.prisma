@@ -1,0 +1,100 @@
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  password  String
+  createdAt DateTime @default(now())
+}
+
+model Workspace {
+  id        String     @id @default(uuid())
+  name      String
+  projects  Project[]
+  createdAt DateTime   @default(now())
+}
+
+model Project {
+  id          String      @id @default(uuid())
+  name        String
+  workspaceId String
+  workspace   Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  executions  Execution[]
+  createdAt   DateTime    @default(now())
+}
+
+model WorkflowTemplate {
+  id          String   @id @default(uuid())
+  name        String
+  description String?
+  config      Json
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// Single-row config table (always id = "singleton")
+model AppConfig {
+  id              String   @id @default("singleton")
+  ollamaUrl       String   @default("http://localhost:11434")
+  ollamaModel     String   @default("llama3")
+  cleanupDays     Int      @default(7)
+  updatedAt       DateTime @updatedAt
+}
+
+model Execution {
+  id         String   @id @default(uuid())
+  projectId  String
+  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  status     String   @default("PENDING") // PENDING, RUNNING, COMPLETED, FAILED
+  stage      String?  // INIT | DOWNLOAD_DONE | CLIPS_DONE | BRAIN_DONE
+  niche      String?
+  checkpoint Json?    // { videoPath, generatedClips } – resume data
+  logs       Json?
+  clips      Clip[]
+  events     WorkflowEvent[]
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+model Clip {
+  id          String    @id @default(uuid())
+  executionId String
+  execution   Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  clipIndex   Int?      // 0-based index within the execution
+  filePath    String
+  viralScore  Float?
+  hooks       Json?
+  hashtags    Json?
+  status      String    @default("PENDING") // PENDING, APPROVED, REJECTED
+  createdAt   DateTime  @default(now())
+}
+
+model WorkflowEvent {
+  id          String    @id @default(uuid())
+  executionId String
+  execution   Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  type        String    // e.g. SNAPSHOT, STAGE_CHANGE, LOG_MESSAGE, WARN, ERROR
+  stage       String?
+  message     String?
+  level       String    @default("INFO")
+  version     String    @default("v1")
+  metadata    Json?
+  createdAt   DateTime  @default(now())
+
+  @@index([executionId])
+}
+
+model StageMetric {
+  id          String   @id @default(uuid())
+  stage       String   @unique
+  avgTimeSec  Float    @default(0)
+  totalRuns   Int      @default(0)
+  updatedAt   DateTime @updatedAt
+}
+

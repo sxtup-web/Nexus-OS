@@ -1,0 +1,106 @@
+# PROJECT_STATE.md — Nexus Studio
+
+> Única fuente oficial del estado del proyecto.
+> No contiene metodología ni procesos. Para eso ver `docs/governance/`.
+> Para incorporarte: seguir `docs/governance/AI_BOOT_SEQUENCE.md`.
+
+---
+
+## Estado General
+
+- **Versión**: v1.0.0-rc.1 (PVS)
+- **Estado**: Product Validation Sprint (PVS) — EN CURSO 🚧
+- **Próximo milestone**: v1.1 (Agente Inteligente - Pausado)
+- **Último bloque completado**: Reestructuración documental de visión (v1.1)
+
+---
+
+## Estado Operacional
+
+| Servicio | Estado | Puerto | Notas |
+|---|---|---|---|
+| nexus-backend | ✅ Activo | 4000 | Node.js 20, Express 5, Prisma 7 |
+| nexus-postgres | ✅ Activo + Healthy | 5432 | Healthcheck pg_isready activo |
+| nexus-redis | ✅ Activo + Healthy | 6379 | Healthcheck redis-cli ping activo |
+| worker | ✅ Activo | 8000 | Smart Wake/Sleep activo |
+| prep | ✅ Activo | 8001 | Smart Wake/Sleep activo |
+| brain | ✅ Activo | 8002 | ollama_ok: true |
+| ollama | ✅ Activo (Host OS) | 11434 | OLLAMA_HOST=0.0.0.0 configurado |
+
+---
+
+## Estado Arquitectónico
+
+```
+Frontend (React 19 + Vite 6)
+    └── Backend (Node.js 20 + Express 5 + BullMQ 5)
+        ├── PostgreSQL 15 (Prisma 7)
+        ├── Redis 7 (BullMQ)
+        ├── Worker (Python 3.11 + FastAPI + FFmpeg + yt-dlp + Whisper)
+        ├── Prep (Python 3.11 + FastAPI + FFmpeg)
+        └── Brain (Python 3.11 + FastAPI → Ollama qwen2.5:1.5b)
+```
+
+Ver mapa completo en `PROJECT_INDEX.md`.
+
+---
+
+## Blockers Activos
+
+Ninguno. ✅
+
+---
+
+## Riesgos Conocidos
+
+| Riesgo | Clasificación | Acción |
+|---|---|---|
+| Ollama binding: si el Host OS se recrea, debe reaplicarse el override systemd | 🟡 Operacional | Documentado en `docs/DEPLOYMENT.md` + `docs/adr/ADR-004` |
+| Sin tests E2E de UI | 🟢 Resuelto | Implementado en Bloque 11 (Playwright) |
+| Código duplicado en Python (log, detect_encoder, enc_params) | 🟡 Deuda técnica | Planificado en v1.1 |
+| Brain SQLite endpoints sin consumidor externo | 🟡 Deuda técnica | Planificado en v1.1 (feedback loop) |
+
+---
+
+## Checklist RC1 (Cerrado)
+
+- ✅ Pipeline E2E verificado (Download → Clips → Prep → Brain → Ollama)
+- ✅ Inferencia Ollama real desde contenedor
+- ✅ Backend smoke tests (Jest + Supertest): 2/2 ✅
+- ✅ Frontend component tests (Vitest + React Testing Library): 2/2 ✅
+- ✅ Backups operacionales (`scripts/backup.sh` y `restore.sh`)
+- ✅ 0 secretos hardcodeados
+- ✅ Healthchecks en Postgres y Redis
+- ✅ Log rotation en todos los contenedores
+- ✅ Documentación completa y viva
+- ✅ `docs/releases/RC1_VALIDATION.md` generado con evidencia técnica
+- ✅ `docs/releases/RELEASE_NOTES_v1.0.0-rc.1.md` generado
+
+---
+
+## Siguiente Objetivo (v1.1)
+
+Ver `docs/ROADMAP.md` y `docs/HANDOFF.md` para las tareas del próximo sprint.
+
+Prioridades:
+1. Refactor Python: módulo compartido `nexus_utils.py`
+2. Brain Feedback Loop (integrar `/save-clip` y `/feedback`)
+3. Observabilidad opcional (Prometheus)
+
+---
+
+## Historial de Bloques
+
+| Bloque | Descripción | Estado |
+|---|---|---|
+| 11 | Infraestructura Playwright E2E: DB de testing aislada (5433), POM, Fixtures, Tests Smoke/Dashboard | ✅ |
+| 10 | Reestructuración documental completa: governance/, adr/, releases/, PROJECT_INDEX, PROJECT_CONSTITUTION, AI_BOOT_SEQUENCE, AI_OPERATIONS_MANUAL, GLOSSARY, ADRs 001-004 | ✅ |
+| 9 | Release Freeze: auditoría adversarial completa, 0 deps sin uso, 0 endpoints sin consumidor, RC1_VALIDATION, RELEASE_NOTES generados | ✅ |
+| 8 | Validación E2E post-fix Ollama. Pipeline Worker→Prep→Brain verificado en producción | ✅ |
+| 7 | Auditoría SRE adversarial. Blocker Ollama identificado y documentado | ✅ |
+| 6 | Frontend tests: Vitest + React Testing Library + happy-dom | ✅ |
+| 5 | Backend smoke tests (Jest + Supertest). Scripts backup/restore operacionales | ✅ |
+| 4 | Secretos a .env, healthchecks Docker, ErrorBoundary React, mount producción | ✅ |
+| 3 | Eliminación de n8n, consolidación red Docker | ✅ |
+| 2 | Cascade deletes Prisma, try-catch BullMQ, idempotencia | ✅ |
+| 1 | Reintentos axios-retry, BullMQ opts, resiliencia distribuida | ✅ |
