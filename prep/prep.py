@@ -46,6 +46,8 @@ class PrepReq(BaseModel):
     voice_clarity: Optional[bool] = True
     target_lufs: Optional[float] = -14.0
     output_filename: Optional[str] = None
+    style: Optional[str] = None
+    color_grade: Optional[str] = None
 
 class CleanupReq(BaseModel):
     max_age_days: Optional[int] = 2

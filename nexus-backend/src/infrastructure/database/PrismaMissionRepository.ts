@@ -5,28 +5,23 @@ import { MissionBriefSchema } from '../../application/mission/briefValidator';
 import { MissionOperationalStatus } from '../../domain/mission/MissionStatus';
 import { ExecutionPlan } from '../../domain/mission/types';
 
-// We share a single PrismaClient instance per standard practices, or receive it via DI.
-// For now, we import the existing client instance.
 import { prisma } from '../../db/client';
 
 export class PrismaMissionRepository implements MissionRepository {
   
   async save(mission: Mission): Promise<void> {
-    // We map the Domain aggregate to the Prisma Execution schema.
     const data = {
       projectId: mission.projectId,
       status: mission.status,
-      // Map missionBrief and executionPlan to Prisma JSON
       missionBrief: mission.brief as any, 
       executionPlan: mission.plan as any,
+      activeExecutionId: mission.activeExecutionId,
     };
 
-    // Upsert or update depending on if the mission already exists.
-    // In our domain, we assume the ID is provided or created upfront.
-    const existing = await prisma.execution.findUnique({ where: { id: mission.id } });
+    const existing = await prisma.mission.findUnique({ where: { id: mission.id } });
 
     if (existing) {
-      await prisma.execution.update({
+      await prisma.mission.update({
         where: { id: mission.id },
         data: {
           ...data,
@@ -34,7 +29,7 @@ export class PrismaMissionRepository implements MissionRepository {
         }
       });
     } else {
-      await prisma.execution.create({
+      await prisma.mission.create({
         data: {
           id: mission.id,
           ...data,
@@ -45,15 +40,34 @@ export class PrismaMissionRepository implements MissionRepository {
     }
   }
 
+  async createExecution(executionId: string, missionId: string, attempt: number): Promise<void> {
+    await prisma.execution.create({
+      data: {
+        id: executionId,
+        missionId: missionId,
+        attempt,
+        status: 'PENDING',
+        stage: 'INIT',
+      }
+    });
+  }
+
+  async updateExecution(executionId: string, status: string, stage?: string): Promise<void> {
+    const data: any = { status };
+    if (stage) data.stage = stage;
+    await prisma.execution.update({
+      where: { id: executionId },
+      data,
+    });
+  }
+
   async findById(id: string): Promise<Mission | null> {
-    const record = await prisma.execution.findUnique({
+    const record = await prisma.mission.findUnique({
       where: { id }
     });
 
     if (!record) return null;
 
-    // Strict validation/rehydration of Domain Objects from Prisma JSON
-    // If the DB has invalid JSON, we fail loudly here (Anti-Corruption).
     const brief = record.missionBrief 
       ? MissionBriefSchema.parse(record.missionBrief)
       : null;
@@ -70,10 +84,9 @@ export class PrismaMissionRepository implements MissionRepository {
       record.status as MissionOperationalStatus,
       brief,
       plan,
+      record.activeExecutionId,
       record.createdAt,
-      record.updatedAt,
-      // checkpoint, logs, etc could go into metadata if needed
-      { stage: record.stage, niche: record.niche } 
+      record.updatedAt
     );
   }
 }

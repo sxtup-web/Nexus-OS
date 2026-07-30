@@ -11,7 +11,11 @@ import { IntentResponseDto, ConversationalParseResult } from './dto/IntentRespon
 import { v4 as uuidv4 } from 'uuid';
 import { Mission } from '../domain/mission/Mission';
 import { PrismaMissionRepository } from '../infrastructure/database/PrismaMissionRepository';
+import { MissionService } from '../application/mission/MissionService';
 import { MissionExecutionDto } from './dto/MissionExecutionDto';
+
+const missionRepo = new PrismaMissionRepository();
+const missionService = new MissionService(missionRepo);
 
 const router = Router();
 
@@ -119,9 +123,38 @@ router.post('/chat/intent', async (req: Request, res: Response) => {
 
 
 /**
+ * POST /api/missions
+ * Canonical endpoint to create a new mission.
+ */
+router.post('/missions', async (req: Request, res: Response) => {
+  try {
+    const { projectId, brief, executionPlan } = req.body;
+
+    if (!projectId || !brief || !executionPlan) {
+      res.status(400).json({ error: 'Missing projectId, brief, or executionPlan' });
+      return;
+    }
+
+    const { mission, jobId } = await missionService.createMission(projectId, brief, executionPlan);
+
+    res.status(201).json({ 
+      mission: {
+        id: mission.id,
+        projectId: mission.projectId,
+        status: mission.status,
+      },
+      jobId, 
+      message: 'Mission created and execution enqueued' 
+    });
+  } catch (error: any) {
+    console.error('Error creating mission:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
  * POST /api/executions
- * Create a new execution and enqueue a PROCESS_VIDEO job.
- * Body: { projectId, brief, executionPlan }
+ * @deprecated Use /api/missions instead. Kept for backward compatibility.
  */
 router.post('/executions', async (req: Request, res: Response) => {
   try {
@@ -132,53 +165,45 @@ router.post('/executions', async (req: Request, res: Response) => {
       return;
     }
 
-    // Instanciate aggregate root (Domain)
-    // For a new mission, we generate an ID and set QUEUED status
-    const missionId = uuidv4();
-    const mission = new Mission(
-      missionId,
-      projectId,
-      'QUEUED',
-      brief,
-      executionPlan,
-      new Date(),
-      new Date()
-    );
+    const { mission, jobId } = await missionService.createMission(projectId, brief, executionPlan);
 
-    // Save to DB via Repository (Infrastructure)
-    const repo = new PrismaMissionRepository();
-    await repo.save(mission);
-
-    // Anti-Corruption Layer (ACL): Map the Domain Aggregate (Mission) to the Integration Contract (MissionExecutionDto)
-    const dto: MissionExecutionDto = {
-      schema_version: "1.0",
-      execution_id: mission.id,
-      brief: mission.brief,
-      plan: mission.plan
-    };
-
-    const job = await executionQueue.add('process-video', {
-      type: 'PROCESS_VIDEO',
-      executionId: mission.id,
-      data: dto
-    }, {
-      attempts: 3,
-      removeOnComplete: true,
-    });
-
+    // Legacy response format
     res.status(201).json({ 
       execution: {
         id: mission.id,
         projectId: mission.projectId,
         status: mission.status,
         stage: 'INIT',
-        niche: brief.niche
+        niche: (brief as any).niche
       },
-      jobId: job.id, 
+      jobId, 
       message: 'Execution created and job enqueued' 
     });
   } catch (error: any) {
     console.error('Error creating execution:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * POST /api/missions/:id/retry
+ * Retries a failed mission.
+ */
+router.post('/missions/:id/retry', async (req: Request, res: Response) => {
+  try {
+    const { mission, jobId } = await missionService.retryMission(req.params.id as string);
+
+    res.status(201).json({ 
+      mission: {
+        id: mission.id,
+        projectId: mission.projectId,
+        status: mission.status,
+      },
+      jobId, 
+      message: 'Mission retry initiated' 
+    });
+  } catch (error: any) {
+    console.error('Error retrying mission:', error);
     res.status(500).json({ error: error.message });
   }
 });
@@ -193,13 +218,33 @@ router.get('/executions', async (req: Request, res: Response) => {
     const { projectId } = req.query;
     const where = projectId ? { projectId: projectId as string } : {};
 
-    const executions = await prisma.execution.findMany({
+    const missions = await prisma.mission.findMany({
       where,
-      include: { clips: true },
+      include: { 
+        executions: {
+          include: { clips: true },
+          orderBy: { createdAt: 'desc' }
+        } 
+      },
       orderBy: { createdAt: 'desc' },
     });
 
-    res.json(executions);
+    // Map to old Execution structure for frontend compatibility
+    const formatted = missions.map(m => {
+      // Find the active execution or the latest one
+      const activeExec = m.executions.find(e => e.id === m.activeExecutionId) || m.executions[0];
+      return {
+        id: m.id,
+        projectId: m.projectId,
+        status: m.status, // Mission status
+        stage: activeExec?.stage || 'INIT',
+        niche: m.missionBrief ? (m.missionBrief as any).niche : undefined,
+        createdAt: m.createdAt,
+        clips: activeExec?.clips || [],
+      };
+    });
+
+    res.json(formatted);
   } catch (error: any) {
     console.error('Error listing executions:', error);
     res.status(500).json({ error: error.message });
@@ -212,17 +257,32 @@ router.get('/executions', async (req: Request, res: Response) => {
  */
 router.get('/executions/:id', async (req: Request, res: Response) => {
   try {
-    const execution = await prisma.execution.findUnique({
+    const mission = await prisma.mission.findUnique({
       where: { id: req.params.id as string },
-      include: { clips: true },
+      include: { executions: { include: { clips: true }, orderBy: { createdAt: 'desc' } } },
     });
 
-    if (!execution) {
+    if (!mission) {
       res.status(404).json({ error: 'Execution not found' });
       return;
     }
 
-    res.json(execution);
+    const activeExec = mission.executions.find(e => e.id === mission.activeExecutionId) || mission.executions[0];
+    const formatted = {
+      id: mission.id,
+      projectId: mission.projectId,
+      status: mission.status,
+      stage: activeExec?.stage || 'INIT',
+      niche: mission.missionBrief ? (mission.missionBrief as any).niche : undefined,
+      createdAt: mission.createdAt,
+      clips: activeExec?.clips || [],
+      missionBrief: mission.missionBrief,
+      executionPlan: mission.executionPlan,
+      logs: activeExec?.logs || null,
+      checkpoint: activeExec?.checkpoint || null
+    };
+
+    res.json(formatted);
   } catch (error: any) {
     console.error('Error fetching execution:', error);
     res.status(500).json({ error: error.message });
@@ -245,10 +305,11 @@ router.get('/workflows/:id/events', async (req: Request, res: Response) => {
 
   // Send an initial SNAPSHOT event
   try {
-    const execution = await prisma.execution.findUnique({
+    const mission = await prisma.mission.findUnique({
       where: { id: executionId },
-      include: { clips: { orderBy: { clipIndex: 'asc' } } },
+      include: { executions: { include: { clips: { orderBy: { clipIndex: 'asc' } } } } },
     });
+    const execution = mission?.executions.find(e => e.id === mission.activeExecutionId) || mission?.executions[0];
 
     const historicalMetrics = await TelemetryService.getStageMetrics();
 
@@ -382,10 +443,18 @@ router.get('/jobs/:jobId', async (req: Request, res: Response) => {
 router.get('/projects', async (_req: Request, res: Response) => {
   try {
     const projects = await prisma.project.findMany({
-      include: { executions: { select: { id: true, status: true, createdAt: true } } },
+      include: { missions: { select: { id: true, status: true, createdAt: true } } },
       orderBy: { createdAt: 'desc' },
     });
-    res.json(projects);
+    
+    const formatted = projects.map(p => {
+      const { missions, ...rest } = p;
+      return {
+        ...rest,
+        executions: missions // Map for frontend compatibility
+      };
+    });
+    res.json(formatted);
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -596,22 +665,27 @@ router.get('/system/dashboard', async (_req: Request, res: Response) => {
  */
 router.get('/system/insights', async (_req: Request, res: Response) => {
   try {
-    const executions = await prisma.execution.findMany({
-      include: { clips: { select: { viralScore: true } } },
-      where: { status: 'COMPLETED', niche: { not: null } },
+    const missions = await prisma.mission.findMany({
+      include: { executions: { include: { clips: { select: { viralScore: true } } } } },
+      where: { status: 'COMPLETED' },
     });
 
     const nicheStats: Record<string, { totalScore: number, count: number }> = {};
     
-    executions.forEach(ex => {
-      const niche = ex.niche as string;
+    missions.forEach(m => {
+      const brief: any = m.missionBrief;
+      const niche = brief?.niche;
+      if (!niche) return;
+
       if (!nicheStats[niche]) nicheStats[niche] = { totalScore: 0, count: 0 };
       
-      ex.clips.forEach(c => {
-        if (c.viralScore != null) {
-          nicheStats[niche].totalScore += c.viralScore;
-          nicheStats[niche].count += 1;
-        }
+      m.executions.forEach(ex => {
+        ex.clips.forEach(c => {
+          if (c.viralScore != null) {
+            nicheStats[niche].totalScore += c.viralScore;
+            nicheStats[niche].count += 1;
+          }
+        });
       });
     });
     
@@ -712,9 +786,9 @@ router.post('/system/cleanup', async (_req: Request, res: Response) => {
       }
     }
 
-    // 1. Delete Executions from DB (cascade deletes Clips)
+    // 1. Delete Missions from DB (cascade deletes Executions and Clips)
     const cutoffDate = new Date(now - cutoffMs);
-    const dbDeleted = await prisma.execution.deleteMany({
+    const dbDeleted = await prisma.mission.deleteMany({
       where: {
         createdAt: {
           lt: cutoffDate

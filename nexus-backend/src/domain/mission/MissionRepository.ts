@@ -15,4 +15,15 @@ export interface MissionRepository {
    * Retrieves a Mission aggregate by its ID.
    */
   findById(id: string): Promise<Mission | null>;
+
+  /**
+   * Creates a new Execution record for a Mission (Operational).
+   * Generates attempting logic explicitly.
+   */
+  createExecution(executionId: string, missionId: string, attempt: number): Promise<void>;
+
+  /**
+   * Updates an existing Execution record status.
+   */
+  updateExecution(executionId: string, status: string, stage?: string): Promise<void>;
 }

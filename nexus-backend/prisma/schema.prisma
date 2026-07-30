@@ -25,7 +25,7 @@ model Project {
   name        String
   workspaceId String
   workspace   Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  executions  Execution[]
+  missions    Mission[]
   createdAt   DateTime    @default(now())
 }
 
@@ -47,21 +47,35 @@ model AppConfig {
   updatedAt       DateTime @updatedAt
 }
 
+model Mission {
+  id                String      @id @default(uuid())
+  projectId         String
+  project           Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  status            String      @default("QUEUED") // QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED
+  missionBrief      Json?
+  executionPlan     Json?
+  activeExecutionId String?
+  executions        Execution[]
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+}
+
 model Execution {
-  id            String   @id @default(uuid())
-  projectId     String
-  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  status        String   @default("QUEUED") // QUEUED, RUNNING, COMPLETED, FAILED, REVIEW
-  stage         String?  // INIT | DOWNLOAD_DONE | CLIPS_DONE | BRAIN_DONE
-  niche         String?
-  missionBrief  Json?    // Serialized MissionBrief from Domain
-  executionPlan Json?    // Serialized ExecutionPlan from Domain
-  checkpoint    Json?    // { videoPath, generatedClips } – resume data
-  logs          Json?
-  clips         Clip[]
-  events        WorkflowEvent[]
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  id          String   @id @default(uuid())
+  missionId   String
+  mission     Mission  @relation(fields: [missionId], references: [id], onDelete: Cascade)
+  attempt     Int      @default(1)
+  status      String   @default("PENDING") // PENDING, RUNNING, COMPLETED, FAILED, RETRYING
+  stage       String?
+  checkpoint  Json?
+  logs        Json?
+  workerId    String?
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  clips       Clip[]
+  events      WorkflowEvent[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 }
 
 model Clip {

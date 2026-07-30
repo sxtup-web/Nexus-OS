@@ -1,9 +1,13 @@
 export type MissionOperationalStatus = 
-  | 'DRAFT' 
-  | 'READY' 
-  | 'CONFIRMED' 
   | 'QUEUED' 
   | 'RUNNING' 
-  | 'REVIEW' 
   | 'COMPLETED' 
-  | 'FAILED';
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type ExecutionOperationalStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'RETRYING';

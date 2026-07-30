@@ -3,7 +3,12 @@ import IORedis from 'ioredis';
 import dotenv from 'dotenv';
 import { wakeUpServices } from '../engine/dockerManager.js';
 import { prisma } from '../db/client.js';
+import { PrismaMissionRepository } from '../infrastructure/database/PrismaMissionRepository.js';
+import { MissionService } from '../application/mission/MissionService.js';
 import axios from 'axios';
+
+const missionRepo = new PrismaMissionRepository();
+const missionService = new MissionService(missionRepo);
 import axiosRetry from 'axios-retry';
 import { TelemetryService } from '../telemetry/index.js';
 
@@ -79,10 +84,7 @@ async function processJob(job: Job) {
       const checkpoint = (execution.checkpoint ?? {}) as any;
 
       if (execution.status !== 'RUNNING') {
-        await prisma.execution.update({
-          where: { id: executionId },
-          data: { status: 'RUNNING' },
-        });
+        await missionService.updateExecutionStatus(executionId, 'RUNNING');
       }
 
       // ── PHASE 1 — DOWNLOAD ─────────────────────────────────────────────────
@@ -95,7 +97,7 @@ async function processJob(job: Job) {
         await setStage(executionId, 'DOWNLOAD');
         await logMsg(executionId, `Downloading video...`);
         const t_start_download = Date.now();
-        const downloadRes = await axios.post(`${WORKER_URL}/download`, dto);
+        const downloadRes = await axios.post(`${WORKER_URL}/download`, { mission: dto });
         await TelemetryService.recordStageDuration('DOWNLOAD', (Date.now() - t_start_download) / 1000);
         videoPath = downloadRes.data.video_path;
 
@@ -215,12 +217,11 @@ async function processJob(job: Job) {
       await prisma.execution.update({
         where: { id: executionId },
         data: {
-          status: 'COMPLETED',
-          stage: 'COMPLETE',
           logs: { message: 'Success', clipsCount: finalClips.length, metrics },
           checkpoint: { ...checkpoint, metrics }
         },
       });
+      await missionService.updateExecutionStatus(executionId, 'COMPLETED', 'COMPLETE');
 
       await setStage(executionId, 'COMPLETE');
       await logMsg(executionId, `Processing complete. Generated ${finalClips.length} clips.`);
@@ -239,8 +240,9 @@ async function processJob(job: Job) {
     try {
       await prisma.execution.update({
         where: { id: executionId },
-        data: { status: 'FAILED', logs: { error: errorMessage, stack: error.stack } },
+        data: { logs: { error: errorMessage, stack: error.stack } },
       });
+      await missionService.updateExecutionStatus(executionId, 'FAILED');
     } catch (dbError) {
       console.error(`Failed to write FAILED state to DB:`, dbError);
     }

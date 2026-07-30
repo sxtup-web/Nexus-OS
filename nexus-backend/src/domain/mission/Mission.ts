@@ -7,11 +7,12 @@ import { MissionOperationalStatus } from './MissionStatus';
  */
 export class Mission {
   constructor(
-    public readonly id: string, // Logical Mission ID (currently maps to Execution ID in infra)
+    public readonly id: string, // Logical Mission ID
     public readonly projectId: string,
     public status: MissionOperationalStatus,
     public readonly brief: MissionBrief,
     public readonly plan: ExecutionPlan,
+    public activeExecutionId: string | null,
     public readonly createdAt: Date,
     public updatedAt: Date,
     public metadata?: Record<string, any>
