@@ -29,36 +29,9 @@ for d in [DOWNLOADS_DIR, CLIPS_DIR, TRANSCRIPTS_DIR, PREVIEWS_DIR]:
 JOBS: Dict[str, dict] = {}
 _pool = ThreadPoolExecutor(max_workers=2)
 
-def log(msg, level="INFO"):
-    print(f"{datetime.now().isoformat()} [{level}] {msg}", file=sys.stderr)
+from nexus_core.utils import log, detect_encoder, enc_params, ENC
+from nexus_core.dto import MissionExecutionDto
 
-# ── HARDWARE ENCODER ─────────────────────────────────────────────────
-def detect_encoder() -> str:
-    env_enc = os.environ.get("FFMPEG_ENCODER")
-    if env_enc:
-        log(f"Encoder (forzado por env): {env_enc}")
-        return env_enc
-    try:
-        r = subprocess.run(["ffmpeg","-hide_banner","-encoders"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
-        o = r.stdout
-        if "h264_nvenc"   in o: log("Encoder: h264_nvenc");  return "h264_nvenc"
-        if "h264_vaapi"   in o and glob.glob("/dev/dri/render*"):
-            log("Encoder: h264_vaapi"); return "h264_vaapi"
-        if "h264_qsv"     in o: log("Encoder: h264_qsv");    return "h264_qsv"
-        if "h264_v4l2m2m" in o: log("Encoder: h264_v4l2m2m");return "h264_v4l2m2m"
-    except: pass
-    log("Encoder: libx264 (software)")
-    return "libx264"
-
-ENC = detect_encoder()
-
-def enc_params() -> List[str]:
-    if ENC == "libx264":    return ["-crf","22","-preset","fast"]
-    if ENC == "h264_nvenc": return ["-cq","22","-preset","p4","-tune","hq"]
-    if ENC in ("h264_vaapi","h264_v4l2m2m"): return ["-b:v","5M"]
-    if ENC == "h264_qsv":   return ["-global_quality","22"]
-    return ["-crf","22","-preset","fast"]
 
 # ── WHISPER (carga única) ────────────────────────────────────────────
 _whisper_model = None
@@ -492,27 +465,13 @@ except:
 
 # ── PYDANTIC MODELS ──────────────────────────────────────────────────
 class DownloadReq(BaseModel):
-    url: str
+    mission: MissionExecutionDto
     quality: Optional[str] = "720"
     max_retries: Optional[int] = 3
 
 class ClipsReq(BaseModel):
+    mission: MissionExecutionDto
     video_path: str
-    num_clips: Optional[int] = Field(3, ge=1, le=5)
-    min_duration: Optional[int] = Field(MIN_LIMITS["default"], ge=MIN_LIMITS["ge"], le=MIN_LIMITS["le"])
-    max_duration: Optional[int] = Field(MAX_LIMITS["default"], ge=MAX_LIMITS["ge"], le=MAX_LIMITS["le"])
-    niche: Optional[str] = "finance"
-    transcribe: Optional[bool] = True
-    analyze_content: Optional[bool] = True
-    region: Optional[str] = "US"
-    # compat con versiones anteriores
-    smart_select: Optional[bool] = True
-    extract_thumbnail: Optional[bool] = True
-    avoid_silence: Optional[bool] = True
-    detect_hooks: Optional[bool] = True
-    platform: Optional[str] = "tiktok"
-    captions_style: Optional[str] = "viral"
-    reframe: Optional[bool] = True
 
 class CleanupReq(BaseModel):
     max_age_days: Optional[int] = 2
@@ -541,7 +500,7 @@ def health():
 @app.post("/download")
 async def download(req: DownloadReq):
     try:
-        return download_core(req.url, req.quality or "720", req.max_retries or 3)
+        return download_core(req.mission.brief.url, req.quality or "720", req.max_retries or 3)
     except HTTPException: raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -558,10 +517,10 @@ async def generate_clips(req: ClipsReq):
             _pool,
             lambda: generate_clips_core(
                 req.video_path,
-                req.num_clips or 3,
-                req.min_duration or 30,
-                req.max_duration or 45,
-                req.niche or "finance"
+                req.mission.brief.count,
+                req.mission.brief.duration_sec,
+                req.mission.brief.duration_sec + 30,  # Max duration, just adding 30s as buffer for now
+                req.mission.brief.niche
             )
         )
         elapsed = round(time.time()-t0, 1)

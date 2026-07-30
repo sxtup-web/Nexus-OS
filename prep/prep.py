@@ -16,25 +16,7 @@ SHARED     = "/shared"
 PREPPED    = f"{SHARED}/prepped"
 os.makedirs(PREPPED, exist_ok=True)
 
-def log(msg, level="INFO"):
-    print(f"{datetime.now().isoformat()} [{level}] {msg}", file=sys.stderr)
-
-def detect_encoder() -> str:
-    env_enc = os.environ.get("FFMPEG_ENCODER")
-    if env_enc:
-        return env_enc
-    try:
-        r = subprocess.run(["ffmpeg","-hide_banner","-encoders"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
-        o = r.stdout
-        if "h264_nvenc"   in o: return "h264_nvenc"
-        if "h264_vaapi"   in o and glob.glob("/dev/dri/render*"): return "h264_vaapi"
-        if "h264_qsv"     in o: return "h264_qsv"
-        if "h264_v4l2m2m" in o: return "h264_v4l2m2m"
-    except: pass
-    return "libx264"
-
-ENC = detect_encoder()
+from nexus_core.utils import log, detect_encoder, enc_params, ENC
 log(f"Prep V2 CLEAN iniciando | encoder: {ENC}")
 
 def get_video_info(path: str) -> dict:
@@ -54,20 +36,16 @@ def get_video_info(path: str) -> dict:
     except:
         return {"duration":0,"width":1080,"height":1920,"size_bytes":0}
 
-def enc_params() -> List[str]:
-    if ENC == "libx264":    return ["-crf","22","-preset","fast"]
-    if ENC == "h264_nvenc": return ["-cq","22","-preset","p4"]
-    if ENC in ("h264_vaapi","h264_v4l2m2m"): return ["-b:v","5M"]
-    return ["-crf","22","-preset","fast"]
+
+from nexus_core.dto import MissionExecutionDto
 
 class PrepReq(BaseModel):
+    mission: MissionExecutionDto
     clip_path: str
     noise_reduction: Optional[bool] = True
     voice_clarity: Optional[bool] = True
     target_lufs: Optional[float] = -14.0
     output_filename: Optional[str] = None
-    style: Optional[str] = "clean"
-    color_grade: Optional[str] = "natural"
 
 class CleanupReq(BaseModel):
     max_age_days: Optional[int] = 2

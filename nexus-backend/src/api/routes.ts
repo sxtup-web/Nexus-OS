@@ -11,6 +11,7 @@ import { IntentResponseDto, ConversationalParseResult } from './dto/IntentRespon
 import { v4 as uuidv4 } from 'uuid';
 import { Mission } from '../domain/mission/Mission';
 import { PrismaMissionRepository } from '../infrastructure/database/PrismaMissionRepository';
+import { MissionExecutionDto } from './dto/MissionExecutionDto';
 
 const router = Router();
 
@@ -148,19 +149,18 @@ router.post('/executions', async (req: Request, res: Response) => {
     const repo = new PrismaMissionRepository();
     await repo.save(mission);
 
-    // Anti-Corruption Layer (ACL): Map to Worker's legacy flat structure
+    // Anti-Corruption Layer (ACL): Map the Domain Aggregate (Mission) to the Integration Contract (MissionExecutionDto)
+    const dto: MissionExecutionDto = {
+      schema_version: "1.0",
+      execution_id: mission.id,
+      brief: mission.brief,
+      plan: mission.plan
+    };
+
     const job = await executionQueue.add('process-video', {
       type: 'PROCESS_VIDEO',
       executionId: mission.id,
-      data: { 
-        url: brief.url, 
-        niche: brief.niche, 
-        num_clips: brief.count,
-        min_duration: brief.duration_sec,
-        // The frontend Editor passes duration.max, but our brief currently only stores duration_sec. 
-        // We can pass a default max_duration or derive it. For now, max = min + 30.
-        max_duration: brief.duration_sec + 30
-      },
+      data: dto
     }, {
       attempts: 3,
       removeOnComplete: true,

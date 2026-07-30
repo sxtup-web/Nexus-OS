@@ -65,7 +65,9 @@ async function processJob(job: Job) {
   try {
     const t0_job = Date.now();
     if (type === 'PROCESS_VIDEO') {
-      const { url, niche, num_clips, min_duration, max_duration } = data;
+      const dto = data;
+      const url = dto.brief.url;
+      const niche = dto.brief.niche;
       
       const metrics: any = { totalTimeMs: 0, stages: {} };
 
@@ -93,7 +95,7 @@ async function processJob(job: Job) {
         await setStage(executionId, 'DOWNLOAD');
         await logMsg(executionId, `Downloading video...`);
         const t_start_download = Date.now();
-        const downloadRes = await axios.post(`${WORKER_URL}/download`, { url, quality: '720' });
+        const downloadRes = await axios.post(`${WORKER_URL}/download`, dto);
         await TelemetryService.recordStageDuration('DOWNLOAD', (Date.now() - t_start_download) / 1000);
         videoPath = downloadRes.data.video_path;
 
@@ -163,6 +165,7 @@ async function processJob(job: Job) {
         
         const t_start_prep = Date.now();
         const prepRes = await axios.post(`${PREP_URL}/edit`, {
+          mission: dto,
           clip_path: clip.clip_path,
           noise_reduction: true,
           voice_clarity: true,
@@ -176,7 +179,7 @@ async function processJob(job: Job) {
         
         const t_start_brain = Date.now();
         const briefRes = await axios.post(`${BRAIN_URL}/brief`, {
-          niche,
+          mission: dto,
           clips: [clip],
         });
         await TelemetryService.recordStageDuration('BRAIN', (Date.now() - t_start_brain) / 1000);

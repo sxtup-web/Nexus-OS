@@ -19,8 +19,7 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
 TIMEOUT      = int(os.getenv("OLLAMA_TIMEOUT", "120"))
 os.makedirs(SHARED, exist_ok=True)
 
-def log(msg, level="INFO"):
-    print(f"{datetime.now().isoformat()} [{level}] {msg}", file=sys.stderr)
+from nexus_core.utils import log
 
 # ── DATABASE ─────────────────────────────────────────────────────────
 def get_db():
@@ -307,8 +306,10 @@ class HashtagsMultiReq(BaseModel):
     niche: str
     language: str = "english"
 
+from nexus_core.dto import MissionExecutionDto
+
 class BriefReq(BaseModel):
-    niche: str
+    mission: MissionExecutionDto
     video_title: str = ""
     video_views: int = 0
     clips: List[dict] = []
@@ -425,18 +426,18 @@ async def brief(req: BriefReq):
         t_script_start = time.time()
         sc = req.script
         if not sc or not sc.get("hook_text"):
-            sc = agent_script(req.niche, req.video_title, req.video_views, "educational")
+            sc = agent_script(req.mission.brief.niche, req.video_title, req.video_views, "educational")
         t_script_elapsed = round(time.time() - t_script_start, 2)
         
         # Si no tiene hashtags, generarlos
         t_hashtags_start = time.time()
         ht = req.hashtags
         if not ht or not ht.get("tiktok"):
-            ht = agent_hashtags_multi(req.niche)
+            ht = agent_hashtags_multi(req.mission.brief.niche)
         t_hashtags_elapsed = round(time.time() - t_hashtags_start, 2)
 
         brief_text = build_brief_text(
-            req.niche, req.video_title, req.video_views,
+            req.mission.brief.niche, req.video_title, req.video_views,
             req.clips, sc, ht, req.transcript_analysis
         )
         total_elapsed = round(time.time() - t0, 2)
