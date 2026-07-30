@@ -8,10 +8,10 @@
 
 ## Estado General
 
-- **Versión**: v1.0.0-rc.1 (PVS)
-- **Estado**: Product Validation Sprint (PVS) — EN CURSO 🚧
-- **Próximo milestone**: v1.1 (Agente Inteligente - Pausado)
-- **Último bloque completado**: Reestructuración documental de visión (v1.1)
+- **Versión**: v1.1.0-dev
+- **Estado**: Hito 2 (Domain & Application) — CERRADO ✅
+- **Próximo milestone**: Hito 3 (Persistencia de Misiones)
+- **Último bloque completado**: Hito 2: Arquitectura de Intent Parsing y Heuristic Isolation (ADR-003)
 
 ---
 
@@ -83,9 +83,9 @@ Ninguno. ✅
 Ver `docs/ROADMAP.md` y `docs/HANDOFF.md` para las tareas del próximo sprint.
 
 Prioridades:
-1. Refactor Python: módulo compartido `nexus_utils.py`
-2. Brain Feedback Loop (integrar `/save-clip` y `/feedback`)
-3. Observabilidad opcional (Prometheus)
+1. **Hito 3**: Persistencia de Misiones (Nexus DB). Integrar Prisma y PostgreSQL para guardar MissionBriefs y ExecutionPlans.
+2. Refactor Python: módulo compartido `nexus_utils.py`
+3. Brain Feedback Loop (integrar `/save-clip` y `/feedback`)
 
 ---
 
@@ -93,6 +93,7 @@ Prioridades:
 
 | Bloque | Descripción | Estado |
 |---|---|---|
+| Hito 2 | Implementación ADR-003: MissionBrief, ExecutionPlan, Domain y Application layers, unificación de validaciones de duración | ✅ |
 | 11 | Infraestructura Playwright E2E: DB de testing aislada (5433), POM, Fixtures, Tests Smoke/Dashboard | ✅ |
 | 10 | Reestructuración documental completa: governance/, adr/, releases/, PROJECT_INDEX, PROJECT_CONSTITUTION, AI_BOOT_SEQUENCE, AI_OPERATIONS_MANUAL, GLOSSARY, ADRs 001-004 | ✅ |
 | 9 | Release Freeze: auditoría adversarial completa, 0 deps sin uso, 0 endpoints sin consumidor, RC1_VALIDATION, RELEASE_NOTES generados | ✅ |

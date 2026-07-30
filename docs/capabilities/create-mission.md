@@ -128,7 +128,7 @@ Response:
 - [x] **Hito 1 ✅** Input con URL → `confidence > 50`, `status: ready`, Brief estructurado.
 - [x] **Hito 1 ✅** Input sin URL → `confidence ≤ 40`, `status: clarify`, mensaje de aclaración.
 - [x] **Hito 1 ✅** Input vacío → rechazado en Node (sin llamar al Brain).
-- [ ] **Hito 2** El Backend genera el Mission Brief completo (plataforma, duración, estrategia real, estimación de tiempo).
+- [x] **Hito 2 ✅** El Backend genera el Mission Brief completo (plataforma, duración, estrategia real, estimación de tiempo). Validado con `test_intent.sh`.
 - [ ] **Hito 3** El Frontend muestra una *MissionBriefCard* (no un globo de chat) cuando `status == ready`.
 - [ ] **Hito 4** Hacer clic en `[Launch Mission]` crea job en Redis, inserta en Postgres y redirige a `/mission-control?workflowId=X`.
 - [ ] **Hito 5** El Worker recoge el Job con el JSON del Mission Brief exactamente igual a como se validó en UI.
@@ -154,3 +154,14 @@ Response:
 | `qwen2.5:1.5b` genera texto template en `strategy` en lugar de estrategia real | Media | Hito 2 (ajuste de prompt) |
 | `platform` devuelve siempre `"tiktok/shorts/reels/unknown"` en lugar de inferir correctamente | Media | Hito 2 (ajuste de prompt) |
 | Latencia alta (20-28s) en modelo semi-frío; inaceptable para UX de producción | Alta | Hito 3 (streaming SSE o fallback a provider cloud) |
+
+### Hito 2 — Domain Layer y Application Layer (Brief Enrichment)
+**Estado:** ✅ Implementado y Validado  
+**Fecha de cierre:** 2026-07-30  
+**Validado por:** Ejecución de `scripts/test_intent.sh`  
+
+#### Decisiones técnicas tomadas
+1. **Unificación de Pruebas (DoD):** El script `scripts/test_brief.sh` se descartó. Toda la validación del flujo conversacional (Intención -> Brief) se consolidó en `scripts/test_intent.sh` como fuente única de verdad.
+2. **Heuristic Isolation (ADR-003):** Se eliminó la responsabilidad del LLM de decidir configuraciones de exportación (ej. Aspect Ratio). Se implementó un validador en la capa de Aplicación que mapea los tipos del Dominio, utilizando la heurística determinista `PlatformConfig.ts` como fallback seguro.
+3. **Fallback para "unknown":** Se estableció que cuando la plataforma es ambigua (`unknown`), el fallback por defecto será `16:9` (`youtube`).
+4. **Validaciones centralizadas de límites:** Se implementó `shared/limits.json` como única fuente de verdad para los límites de duración (`min_duration`, `max_duration`), garantizando que Node.js y el Worker aplican las mismas reglas de forma simétrica.
