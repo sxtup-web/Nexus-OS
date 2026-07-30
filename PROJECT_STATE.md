@@ -8,13 +8,14 @@
 
 ## Estado General
 
-- **Versión**: v1.1.0-dev (Release Candidate Architecture RC-1)
+- **Versión**: v1.1.0-dev (Release Candidate Architecture RC-2)
 - **Estado**:
   - Hito 1 — Finalizado ✅
   - Hito 2 — Finalizado ✅
   - Hito 3 — Finalizado ✅
-- **Próximo milestone**: Hito 4 (Planificación en curso)
-- **Último bloque completado**: Hito 3: Persistencia de Misiones (Aggregate Root & Prisma)
+  - Hito 4 — Finalizado ✅
+- **Próximo milestone**: Hito 5 (Separación física Mission ↔ Execution)
+- **Último bloque completado**: Hito 4: Contrato MissionExecutionDto y librería nexus_core (Python)
 
 ---
 
@@ -60,7 +61,7 @@ Ninguno. ✅
 |---|---|---|
 | Ollama binding: si el Host OS se recrea, debe reaplicarse el override systemd | 🟡 Operacional | Documentado en `docs/DEPLOYMENT.md` + `docs/adr/ADR-004` |
 | Sin tests E2E de UI | 🟢 Resuelto | Implementado en Bloque 11 (Playwright) |
-| Código duplicado en Python (log, detect_encoder, enc_params) | 🟡 Deuda técnica | Planificado en v1.1 (Candidato Hito 4) |
+| Código duplicado en Python (log, detect_encoder, enc_params) | 🟢 Resuelto | Solucionado en Hito 4 con nexus_core |
 | Brain SQLite endpoints sin consumidor externo | 🟡 Deuda técnica | Planificado en v1.1 (feedback loop) |
 
 ---
@@ -81,12 +82,12 @@ Ninguno. ✅
 
 ---
 
-## Siguiente Objetivo (v1.1)
+## Siguiente Objetivo (v1.2)
 
 Ver `docs/ROADMAP.md` y `docs/HANDOFF.md` para las tareas del próximo sprint.
 
-Prioridades (Hito 4 Propuesto):
-1. **Hito 4**: Extensión de Clean Architecture al entorno Python (eliminación del ACL temporal en Node) y/o Separación Física de las tablas `Mission` vs `Execution` (v1.2).
+Prioridades (Hito 5 Propuesto):
+1. **Hito 5**: Separación Física de las tablas `Mission` vs `Execution` en PostgreSQL. Múltiples ejecuciones por Misión.
 2. Brain Feedback Loop (integrar `/save-clip` y `/feedback`).
 
 ---
@@ -95,6 +96,7 @@ Prioridades (Hito 4 Propuesto):
 
 | Bloque | Descripción | Estado |
 |---|---|---|
+| Hito 4 | RC-2. Contrato `MissionExecutionDto`, librería Python `nexus_core`, eliminación payload legacy, Anti-Corruption Layer validado. | ✅ |
 | Hito 3 | Persistencia de Misiones. Aggregate Root Mission. PrismaMissionRepository. Migración `PENDING` a `QUEUED`. Anti-Corruption Layer. | ✅ |
 | Hito 2 | Implementación ADR-003: MissionBrief, ExecutionPlan, Domain y Application layers, unificación de validaciones de duración | ✅ |
 | 11 | Infraestructura Playwright E2E: DB de testing aislada (5433), POM, Fixtures, Tests Smoke/Dashboard | ✅ |

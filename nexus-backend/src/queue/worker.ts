@@ -124,11 +124,8 @@ async function processJob(job: Job) {
         await logMsg(executionId, `Generating clips from ${videoPath}...`);
         const t_start_clipping = Date.now();
         const clipsRes = await axios.post(`${WORKER_URL}/generate-clips`, {
+          mission: dto,
           video_path: videoPath,
-          num_clips: num_clips || 3,
-          niche,
-          min_duration: min_duration || 30,
-          max_duration: max_duration || 60,
         });
         await TelemetryService.recordStageDuration('CLIPPING', (Date.now() - t_start_clipping) / 1000);
         generatedClips = clipsRes.data.clips;
