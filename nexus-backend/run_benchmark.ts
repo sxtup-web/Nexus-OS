@@ -27,7 +27,7 @@ async function run() {
     const execution = await prisma.execution.create({
       data: {
         projectId: project.id,
-        status: 'PENDING',
+        status: 'QUEUED',
         niche: 'technology',
         stage: 'INIT'
       }

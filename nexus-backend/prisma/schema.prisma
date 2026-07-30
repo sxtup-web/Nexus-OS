@@ -48,18 +48,20 @@ model AppConfig {
 }
 
 model Execution {
-  id         String   @id @default(uuid())
-  projectId  String
-  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  status     String   @default("PENDING") // PENDING, RUNNING, COMPLETED, FAILED
-  stage      String?  // INIT | DOWNLOAD_DONE | CLIPS_DONE | BRAIN_DONE
-  niche      String?
-  checkpoint Json?    // { videoPath, generatedClips } – resume data
-  logs       Json?
-  clips      Clip[]
-  events     WorkflowEvent[]
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  id            String   @id @default(uuid())
+  projectId     String
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  status        String   @default("QUEUED") // QUEUED, RUNNING, COMPLETED, FAILED, REVIEW
+  stage         String?  // INIT | DOWNLOAD_DONE | CLIPS_DONE | BRAIN_DONE
+  niche         String?
+  missionBrief  Json?    // Serialized MissionBrief from Domain
+  executionPlan Json?    // Serialized ExecutionPlan from Domain
+  checkpoint    Json?    // { videoPath, generatedClips } – resume data
+  logs          Json?
+  clips         Clip[]
+  events        WorkflowEvent[]
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }
 
 model Clip {

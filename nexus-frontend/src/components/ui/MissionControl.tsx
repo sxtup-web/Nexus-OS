@@ -41,7 +41,7 @@ export default function MissionControl({ workflowId }: MissionControlProps) {
   const [events, setEvents] = useState<WorkflowEvent[]>([]);
   const [currentStage, setCurrentStage] = useState<string>('INIT');
   const [progress, setProgress] = useState<number>(0);
-  const [status, setStatus] = useState<'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED'>('RUNNING');
+  const [status, setStatus] = useState<'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED'>('RUNNING');
   const [historicalMetrics, setHistoricalMetrics] = useState<Record<string, number>>({});
   const [executionData, setExecutionData] = useState<any>(null);
   

@@ -72,7 +72,7 @@ export default function Dashboard() {
     fetchAll();
   }
 
-  const activeExecution = executions.find(e => e.status === 'RUNNING' || e.status === 'PENDING');
+  const activeExecution = executions.find(e => e.status === 'RUNNING' || e.status === 'QUEUED');
   const lastFailed = executions.find(e => e.status === 'FAILED');
   const totalClips = executions.reduce((n, e) => n + (e.clips?.length || 0), 0);
 

@@ -8,6 +8,9 @@ import path from 'path';
 import { validateBrief } from '../application/mission/briefValidator';
 import { buildExecutionPlan } from '../application/mission/briefEnricher';
 import { IntentResponseDto, ConversationalParseResult } from './dto/IntentResponseDto';
+import { v4 as uuidv4 } from 'uuid';
+import { Mission } from '../domain/mission/Mission';
+import { PrismaMissionRepository } from '../infrastructure/database/PrismaMissionRepository';
 
 const router = Router();
 
@@ -117,57 +120,62 @@ router.post('/chat/intent', async (req: Request, res: Response) => {
 /**
  * POST /api/executions
  * Create a new execution and enqueue a PROCESS_VIDEO job.
- * Body: { projectId, url, niche, num_clips? }
+ * Body: { projectId, brief, executionPlan }
  */
 router.post('/executions', async (req: Request, res: Response) => {
   try {
-    const { projectId, url, niche, num_clips, min_duration, max_duration } = req.body;
+    const { projectId, brief, executionPlan } = req.body;
 
-    if (!projectId || !url || !niche) {
-      res.status(400).json({ error: 'projectId, url, and niche are required' });
+    if (!projectId || !brief || !executionPlan) {
+      res.status(400).json({ error: 'Missing projectId, brief, or executionPlan' });
       return;
     }
 
-    const minDur = min_duration || limits.minDurationLimits.default;
-    const maxDur = max_duration || limits.maxDurationLimits.default;
+    // Instanciate aggregate root (Domain)
+    // For a new mission, we generate an ID and set QUEUED status
+    const missionId = uuidv4();
+    const mission = new Mission(
+      missionId,
+      projectId,
+      'QUEUED',
+      brief,
+      executionPlan,
+      new Date(),
+      new Date()
+    );
 
-    if (minDur < limits.minDurationLimits.ge || minDur > limits.minDurationLimits.le) {
-      res.status(400).json({ error: `min_duration must be between ${limits.minDurationLimits.ge} and ${limits.minDurationLimits.le}` });
-      return;
-    }
+    // Save to DB via Repository (Infrastructure)
+    const repo = new PrismaMissionRepository();
+    await repo.save(mission);
 
-    if (maxDur < limits.maxDurationLimits.ge || maxDur > limits.maxDurationLimits.le) {
-      res.status(400).json({ error: `max_duration must be between ${limits.maxDurationLimits.ge} and ${limits.maxDurationLimits.le}` });
-      return;
-    }
-
-    // Create execution record
-    const execution = await prisma.execution.create({
-      data: { projectId, status: 'PENDING', niche, stage: 'INIT' },
-    });
-
-    // Enqueue job for BullMQ worker
+    // Anti-Corruption Layer (ACL): Map to Worker's legacy flat structure
     const job = await executionQueue.add('process-video', {
       type: 'PROCESS_VIDEO',
-      executionId: execution.id,
+      executionId: mission.id,
       data: { 
-        url, 
-        niche, 
-        num_clips: num_clips || 3,
-        min_duration: minDur,
-        max_duration: maxDur
+        url: brief.url, 
+        niche: brief.niche, 
+        num_clips: brief.count,
+        min_duration: brief.duration_sec,
+        // The frontend Editor passes duration.max, but our brief currently only stores duration_sec. 
+        // We can pass a default max_duration or derive it. For now, max = min + 30.
+        max_duration: brief.duration_sec + 30
       },
     }, {
       attempts: 3,
-      backoff: { type: 'exponential', delay: 5000 },
-      removeOnComplete: false,
-      removeOnFail: false
+      removeOnComplete: true,
     });
 
-    res.status(201).json({
-      execution,
-      jobId: job.id,
-      message: 'Execution created and job enqueued',
+    res.status(201).json({ 
+      execution: {
+        id: mission.id,
+        projectId: mission.projectId,
+        status: mission.status,
+        stage: 'INIT',
+        niche: brief.niche
+      },
+      jobId: job.id, 
+      message: 'Execution created and job enqueued' 
     });
   } catch (error: any) {
     console.error('Error creating execution:', error);

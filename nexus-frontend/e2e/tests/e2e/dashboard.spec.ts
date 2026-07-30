@@ -33,7 +33,7 @@ test.describe('Dashboard E2E', () => {
           body: JSON.stringify({
             id: 'test-exec-1',
             url: 'https://youtube.com/watch?v=dQw4w9WgXcQ',
-            status: 'PENDING'
+            status: 'QUEUED'
           })
         });
       } else {

@@ -84,14 +84,37 @@ export default function Editor() {
     try {
       const res = await fetch(`${API}/executions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${localStorage.getItem('token')}`
+        },
         body: JSON.stringify({
           projectId: formProject,
-          url: formUrl,
-          niche: formNiche,
-          num_clips: formClips,
-          min_duration: minDuration,
-          max_duration: maxDuration,
+          brief: {
+            schema_version: "1.0",
+            url: formUrl,
+            platform: 'unknown',
+            niche: formNiche,
+            count: formClips,
+            duration_sec: minDuration,
+            strategy: "Manual strategy from Editor"
+          },
+          executionPlan: {
+            schema_version: "1.0",
+            export_profile: {
+              schema_version: "1.0",
+              ratio: "16:9",
+              codec: "h264",
+              audio_hz: 48000,
+              format: "mp4"
+            },
+            agent_manifest: {
+              schema_version: "1.0",
+              agents: ["Worker", "Prep", "Brain"],
+              estimated_compute_sec: 180
+            },
+            scheduling_hint: "immediate"
+          }
         }),
       });
       
