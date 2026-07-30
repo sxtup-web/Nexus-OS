@@ -480,6 +480,16 @@ def download_core(url: str, quality: str = "720", retries: int = 3) -> dict:
             log(f"Excepción intento {attempt+1}: {e}", "ERROR")
     raise HTTPException(status_code=500, detail=f"Download failed after {retries} attempts: {last_err}")
 
+# ── LOAD LIMITS ──────────────────────────────────────────────────────
+try:
+    with open(f"{SHARED}/limits.json", "r") as f:
+        _limits = json.load(f)
+        MIN_LIMITS = _limits.get("minDurationLimits", {"ge": 15, "le": 60, "default": 30})
+        MAX_LIMITS = _limits.get("maxDurationLimits", {"ge": 20, "le": 180, "default": 60})
+except:
+    MIN_LIMITS = {"ge": 15, "le": 60, "default": 30}
+    MAX_LIMITS = {"ge": 20, "le": 180, "default": 60}
+
 # ── PYDANTIC MODELS ──────────────────────────────────────────────────
 class DownloadReq(BaseModel):
     url: str
@@ -489,8 +499,8 @@ class DownloadReq(BaseModel):
 class ClipsReq(BaseModel):
     video_path: str
     num_clips: Optional[int] = Field(3, ge=1, le=5)
-    min_duration: Optional[int] = Field(30, ge=15, le=60)
-    max_duration: Optional[int] = Field(45, ge=20, le=90)
+    min_duration: Optional[int] = Field(MIN_LIMITS["default"], ge=MIN_LIMITS["ge"], le=MIN_LIMITS["le"])
+    max_duration: Optional[int] = Field(MAX_LIMITS["default"], ge=MAX_LIMITS["ge"], le=MAX_LIMITS["le"])
     niche: Optional[str] = "finance"
     transcribe: Optional[bool] = True
     analyze_content: Optional[bool] = True

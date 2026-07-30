@@ -3,10 +3,26 @@ import { prisma } from '../db/client';
 import { executionQueue } from '../queue';
 import { checkServicesStatus, wakeUpServices, sleepServices } from '../engine/dockerManager';
 import axios from 'axios';
+import fs from 'fs';
+import path from 'path';
+import { validateBrief } from '../application/mission/briefValidator';
+import { buildExecutionPlan } from '../application/mission/briefEnricher';
+import { IntentResponseDto, ConversationalParseResult } from './dto/IntentResponseDto';
 
 const router = Router();
 
 const BRAIN_URL = process.env.BRAIN_URL || 'http://brain:8002';
+const SHARED_DIR = process.env.SHARED_DIR || path.join(__dirname, '../../../../shared');
+
+let limits: any = {
+  minDurationLimits: { ge: 15, le: 60, default: 30 },
+  maxDurationLimits: { ge: 20, le: 180, default: 60 }
+};
+try {
+  limits = JSON.parse(fs.readFileSync(path.join(SHARED_DIR, 'limits.json'), 'utf8'));
+} catch (e) {
+  console.warn('Could not read shared limits.json, using defaults.');
+}
 
 // ─── Chat / Intent Parsing ─────────────────────────────────────────────────────
 
@@ -26,7 +42,7 @@ router.post('/chat/intent', async (req: Request, res: Response) => {
   // Guard: never call LLM with an empty string
   if (!intent || typeof intent !== 'string' || intent.trim().length < 3) {
     res.status(400).json({
-      status: 'clarify',
+      parse_result: 'needs_clarification',
       confidence: 0,
       clarification_msg: 'Por favor, escribe lo que necesitas (mínimo 3 caracteres).',
     });
@@ -50,26 +66,41 @@ router.post('/chat/intent', async (req: Request, res: Response) => {
     // 50-85 → ready but marks uncertain fields (Nexus Proposes)
     // < 50  → clarify (Nexus Asks)
     const confidence: number = data.confidence ?? 0;
-    const status = confidence >= 50 ? 'ready' : 'clarify';
+    let parse_result: ConversationalParseResult = confidence >= 50 ? 'understood' : 'needs_clarification';
+    let validBrief: any = undefined;
+    let execPlan: any = undefined;
 
-    res.json({
-      status,
+    if (parse_result === 'understood' && data.brief) {
+      try {
+        validBrief = validateBrief(data.brief);
+        execPlan = buildExecutionPlan(validBrief);
+      } catch (err) {
+        console.warn('Brief validation failed:', err);
+        parse_result = 'needs_clarification';
+        data.clarification_msg = 'Hubo un problema procesando tu solicitud. Por favor, sé más específico o configura la misión manualmente.';
+      }
+    }
+
+    const responseDto: IntentResponseDto = {
+      parse_result,
       confidence,
-      brief: status === 'ready' ? data.brief : undefined,
-      clarification_msg: status === 'clarify' ? data.clarification_msg : undefined,
-      // Exposes whether Nexus proposes (50-85) vs fully decides (>85)
       action_required: confidence >= 50 && confidence < 85 ? 'review_fields' : null,
+      brief: validBrief,
+      execution_plan: execPlan,
+      clarification_msg: parse_result === 'needs_clarification' ? data.clarification_msg : undefined,
       _meta: {
         brain_latency_sec: data.latency_sec,
         node_latency_ms: latencyMs,
       },
-    });
+    };
+
+    res.json(responseDto);
 
   } catch (error: any) {
     // Brain is down → HTTP 503 + fallback instruction (Spec: §7 Edge Cases)
     if (error.code === 'ECONNREFUSED' || error.code === 'ECONNABORTED' || error.response?.status >= 500) {
       res.status(503).json({
-        status: 'error',
+        parse_result: 'error',
         error: 'brain_unavailable',
         clarification_msg: 'El motor de análisis no está disponible ahora mismo. Puedes configurar la misión manualmente.',
       });
@@ -77,7 +108,7 @@ router.post('/chat/intent', async (req: Request, res: Response) => {
     }
 
     console.error('[/api/chat/intent] Unexpected error:', error.message);
-    res.status(500).json({ status: 'error', error: error.message });
+    res.status(500).json({ parse_result: 'error', error: error.message });
   }
 });
 
@@ -97,6 +128,19 @@ router.post('/executions', async (req: Request, res: Response) => {
       return;
     }
 
+    const minDur = min_duration || limits.minDurationLimits.default;
+    const maxDur = max_duration || limits.maxDurationLimits.default;
+
+    if (minDur < limits.minDurationLimits.ge || minDur > limits.minDurationLimits.le) {
+      res.status(400).json({ error: `min_duration must be between ${limits.minDurationLimits.ge} and ${limits.minDurationLimits.le}` });
+      return;
+    }
+
+    if (maxDur < limits.maxDurationLimits.ge || maxDur > limits.maxDurationLimits.le) {
+      res.status(400).json({ error: `max_duration must be between ${limits.maxDurationLimits.ge} and ${limits.maxDurationLimits.le}` });
+      return;
+    }
+
     // Create execution record
     const execution = await prisma.execution.create({
       data: { projectId, status: 'PENDING', niche, stage: 'INIT' },
@@ -110,8 +154,8 @@ router.post('/executions', async (req: Request, res: Response) => {
         url, 
         niche, 
         num_clips: num_clips || 3,
-        min_duration: min_duration || 30,
-        max_duration: max_duration || 60
+        min_duration: minDur,
+        max_duration: maxDur
       },
     }, {
       attempts: 3,
@@ -502,7 +546,6 @@ router.post('/services/sleep', async (_req: Request, res: Response) => {
 // ─── System & Insights ────────────────────────────────────────────────────────
 
 import { exec } from 'child_process';
-import path from 'path';
 
 /**
  * GET /api/system/dashboard
@@ -578,7 +621,6 @@ router.get('/system/insights', async (_req: Request, res: Response) => {
 
 // ─── App Config ───────────────────────────────────────────────────────────────
 
-import fs from 'fs';
 import { promisify } from 'util';
 const readdir = promisify(fs.readdir);
 const stat = promisify(fs.stat);

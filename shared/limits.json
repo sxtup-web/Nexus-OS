@@ -1,0 +1,1 @@
+{"minDurationLimits": {"ge": 15, "le": 60, "default": 30}, "maxDurationLimits": {"ge": 20, "le": 180, "default": 60}}
