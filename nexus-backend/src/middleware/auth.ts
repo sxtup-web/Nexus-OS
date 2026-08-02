@@ -6,9 +6,9 @@ const JWT_SECRET = process.env.JWT_SECRET || 'nexus-secret-key-for-dev';
 export function authMiddleware(req: Request, res: Response, next: NextFunction) {
   if (req.method === 'OPTIONS') return next();
 
-  const token = req.cookies?.token;
+  const token = req.cookies?.token || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.split(' ')[1] : null);
 
-  if (!token) {
+  if (!token || token === 'null') {
     res.status(401).json({ error: 'Unauthorized: No token provided' });
     return;
   }
