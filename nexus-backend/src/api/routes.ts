@@ -14,6 +14,7 @@ import { PrismaMissionRepository } from '../infrastructure/database/PrismaMissio
 import { MissionService } from '../application/mission/MissionService';
 import { MissionExecutionDto } from './dto/MissionExecutionDto';
 
+
 const missionRepo = new PrismaMissionRepository();
 const missionService = new MissionService(missionRepo);
 
@@ -128,20 +129,36 @@ router.post('/chat/intent', async (req: Request, res: Response) => {
  */
 router.post('/missions', async (req: Request, res: Response) => {
   try {
-    const { projectId, brief, executionPlan } = req.body;
+    const { projectId, brief, executionPlan, conversationId } = req.body;
 
     if (!projectId || !brief || !executionPlan) {
       res.status(400).json({ error: 'Missing projectId, brief, or executionPlan' });
       return;
     }
 
-    const { mission, jobId } = await missionService.createMission(projectId, brief, executionPlan);
+    let validBrief;
+    try {
+      validBrief = validateBrief(brief);
+    } catch (e: any) {
+      res.status(400).json({ error: 'Invalid mission brief', details: e.errors || e.message });
+      return;
+    }
+
+    const { mission, jobId } = await missionService.createMission(projectId, validBrief, executionPlan);
+
+    if (conversationId) {
+      await prisma.mission.update({
+        where: { id: mission.id },
+        data: { conversationId }
+      });
+    }
 
     res.status(201).json({ 
       mission: {
         id: mission.id,
         projectId: mission.projectId,
         status: mission.status,
+        conversationId: conversationId || null,
       },
       jobId, 
       message: 'Mission created and execution enqueued' 
@@ -354,7 +371,12 @@ router.get('/clips', async (req: Request, res: Response) => {
   try {
     const { executionId, status } = req.query;
     const where: any = {};
-    if (executionId) where.executionId = executionId as string;
+    if (executionId) {
+      where.OR = [
+        { executionId: executionId as string },
+        { execution: { missionId: executionId as string } }
+      ];
+    }
     if (status) where.status = status as string;
 
     const clips = await prisma.clip.findMany({
@@ -803,6 +825,143 @@ router.post('/system/cleanup', async (_req: Request, res: Response) => {
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
+});
+
+// ─── Conversations ───────────────────────────────────────────────────────────
+
+/**
+ * GET /api/projects/:projectId/conversations
+ */
+router.get('/projects/:projectId/conversations', async (req: Request, res: Response) => {
+  try {
+    const conversations = await prisma.conversation.findMany({
+      where: { projectId: req.params.projectId as string },
+      orderBy: { updatedAt: 'desc' },
+      include: {
+        messages: {
+          orderBy: { createdAt: 'desc' },
+          take: 1
+        }
+      }
+    });
+    res.json(conversations);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * POST /api/projects/:projectId/conversations
+ */
+router.post('/projects/:projectId/conversations', async (req: Request, res: Response) => {
+  console.log("Conversation endpoint reached. projectId:", req.params.projectId as string);
+  try {
+    const { title } = req.body;
+    const conversation = await prisma.conversation.create({
+      data: {
+        projectId: req.params.projectId as string,
+        title: title || 'Nueva Conversación',
+      }
+    });
+    res.status(201).json(conversation);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * GET /api/conversations/:id
+ */
+router.get('/conversations/:id', async (req: Request, res: Response) => {
+  try {
+    const conversation = await prisma.conversation.findUnique({
+      where: { id: req.params.id as string },
+      include: {
+        messages: { orderBy: { createdAt: 'asc' } },
+        missions: { orderBy: { createdAt: 'desc' } }
+      }
+    });
+    if (!conversation) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    res.json(conversation);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * GET /api/conversations/:id/messages
+ */
+router.get('/conversations/:id/messages', async (req: Request, res: Response) => {
+  try {
+    const messages = await prisma.chatMessage.findMany({
+      where: { conversationId: req.params.id as string },
+      orderBy: { createdAt: 'asc' }
+    });
+    res.json(messages);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * POST /api/conversations/:id/messages
+ */
+router.post('/conversations/:id/messages', async (req: Request, res: Response) => {
+  try {
+    const { sender, content } = req.body;
+    if (!sender || !content) {
+      res.status(400).json({ error: 'sender and content are required' });
+      return;
+    }
+    
+    const message = await prisma.chatMessage.create({
+      data: {
+        conversationId: req.params.id as string,
+        sender,
+        content
+      }
+    });
+    
+    await prisma.conversation.update({
+      where: { id: req.params.id as string },
+      data: { updatedAt: new Date() }
+    });
+    
+    res.status(201).json(message);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * GET /api/missions/:id/events
+ * Server-Sent Events (SSE) endpoint for real-time mission progress.
+ */
+router.get('/missions/:id/events', async (req: Request, res: Response) => {
+  console.log("[SSE] Cliente conectado:", req.params.id);
+  const missionId = req.params.id as string;
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  console.log(`[SSE] A punto de hacer res.write() inicial para: ${missionId}`);
+  res.write(`data: ${JSON.stringify({ type: 'CONNECTED', message: 'SSE Connection Established' })}\n\n`);
+
+  const unsubscribe = TelemetryService.subscribe(missionId, (event) => {
+    console.log(`[SSE] A punto de hacer res.write() evento ${event.type} para: ${missionId}`);
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  });
+
+  req.on('close', () => {
+    console.log(`[SSE] req.on('close') disparado. Conexión cerrada para: ${missionId}`);
+    unsubscribe();
+    res.end();
+  });
 });
 
 export default router;
