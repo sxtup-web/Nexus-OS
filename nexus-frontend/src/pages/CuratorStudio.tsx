@@ -33,6 +33,11 @@ export default function CuratorStudio() {
     try {
       const url = workflowId ? `${API}/clips?executionId=${workflowId}` : `${API}/clips`;
       const res = await fetch(url);
+      if (!res.ok) {
+        setClips([]);
+        setSelectedClip(null);
+        return;
+      }
       const data = await res.json();
       setClips(data);
       if (data.length > 0) {
@@ -46,18 +51,30 @@ export default function CuratorStudio() {
   }
 
   const handleApprove = useCallback(async (clipId: string) => {
-    await fetch(`${API}/clips/${clipId}/approve`, { method: 'PATCH' });
-    setClips(prev => prev.map(c => c.id === clipId ? { ...c, status: 'APPROVED' } : c));
-    if (selectedClip?.id === clipId) {
-      setSelectedClip(prev => prev ? { ...prev, status: 'APPROVED' } : null);
+    try {
+      const res = await fetch(`${API}/clips/${clipId}/approve`, { method: 'PATCH' });
+      if (!res.ok) throw new Error('Error approving clip');
+      setClips(prev => prev.map(c => c.id === clipId ? { ...c, status: 'APPROVED' } : c));
+      if (selectedClip?.id === clipId) {
+        setSelectedClip(prev => prev ? { ...prev, status: 'APPROVED' } : null);
+      }
+    } catch (e) {
+      console.error(e);
+      alert('Hubo un error al aprobar el clip.');
     }
   }, [selectedClip]);
 
   const handleReject = useCallback(async (clipId: string) => {
-    await fetch(`${API}/clips/${clipId}/reject`, { method: 'PATCH' });
-    setClips(prev => prev.map(c => c.id === clipId ? { ...c, status: 'REJECTED' } : c));
-    if (selectedClip?.id === clipId) {
-      setSelectedClip(prev => prev ? { ...prev, status: 'REJECTED' } : null);
+    try {
+      const res = await fetch(`${API}/clips/${clipId}/reject`, { method: 'PATCH' });
+      if (!res.ok) throw new Error('Error rejecting clip');
+      setClips(prev => prev.map(c => c.id === clipId ? { ...c, status: 'REJECTED' } : c));
+      if (selectedClip?.id === clipId) {
+        setSelectedClip(prev => prev ? { ...prev, status: 'REJECTED' } : null);
+      }
+    } catch (e) {
+      console.error(e);
+      alert('Hubo un error al rechazar el clip.');
     }
   }, [selectedClip]);
 
@@ -289,11 +306,12 @@ export default function CuratorStudio() {
                     )}
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                      {(hooksData.title_a || hooksData.title_b) && (
+                      {(hooksData.title_a || hooksData.title_b || hooksData.title_c) && (
                         <div style={{ background: 'rgba(255,255,255,0.03)', padding: 16, borderRadius: 12, border: '1px solid var(--glass-border)' }}>
                           <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', textTransform: 'uppercase', fontWeight: 700, marginBottom: 8 }}>Alternative Titles</div>
                           {hooksData.title_a && <div style={{ marginBottom: 4, fontSize: '0.9rem' }}>• {hooksData.title_a}</div>}
-                          {hooksData.title_b && <div style={{ fontSize: '0.9rem' }}>• {hooksData.title_b}</div>}
+                          {hooksData.title_b && <div style={{ marginBottom: 4, fontSize: '0.9rem' }}>• {hooksData.title_b}</div>}
+                          {hooksData.title_c && <div style={{ fontSize: '0.9rem' }}>• {hooksData.title_c}</div>}
                         </div>
                       )}
                       
@@ -324,15 +342,22 @@ export default function CuratorStudio() {
 
               {/* Hashtags */}
               {(() => {
-                let tags: string[] = [];
+                let tagsList: { platform: string, tags: string[] }[] = [];
                 try {
                   const data = typeof selectedClip.hashtags === 'string' ? JSON.parse(selectedClip.hashtags) : selectedClip.hashtags;
-                  if (Array.isArray(data)) tags = data;
-                  else if (data?.tags && Array.isArray(data.tags)) tags = data.tags;
-                  else if (data?.hashtags && Array.isArray(data.hashtags)) tags = data.hashtags;
+                  if (data) {
+                    if (Array.isArray(data)) tagsList = [{ platform: 'All', tags: data }];
+                    else if (data.tiktok || data.instagram || data.shorts) {
+                        if (data.tiktok && Array.isArray(data.tiktok)) tagsList.push({ platform: 'TikTok', tags: data.tiktok });
+                        if (data.instagram && Array.isArray(data.instagram)) tagsList.push({ platform: 'Instagram', tags: data.instagram });
+                        if (data.shorts && Array.isArray(data.shorts)) tagsList.push({ platform: 'Shorts', tags: data.shorts });
+                    }
+                    else if (data.tags && Array.isArray(data.tags)) tagsList = [{ platform: 'All', tags: data.tags }];
+                    else if (data.hashtags && Array.isArray(data.hashtags)) tagsList = [{ platform: 'All', tags: data.hashtags }];
+                  }
                 } catch(e) {}
 
-                if (tags.length === 0) return null;
+                if (tagsList.length === 0) return null;
 
                 return (
                   <div>
@@ -340,19 +365,28 @@ export default function CuratorStudio() {
                       <h3 style={{ fontSize: '1.1rem', margin: 0, display: 'flex', alignItems: 'center' }}>
                         <Hash size={16} style={{ marginRight: 8 }} /> Tags
                       </h3>
-                      <button className="btn-icon" onClick={() => copyToClipboard(tags.join(' '))} title="Copy Tags">
-                        <Copy size={16} />
-                      </button>
                     </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                      {tags.map((tag: string, i: number) => (
-                        <span key={i} style={{
-                          background: 'rgba(124, 77, 255, 0.15)', color: '#d1bcff',
-                          border: '1px solid rgba(124,77,255,0.3)', padding: '4px 12px',
-                          borderRadius: 999, fontSize: '0.8rem', fontWeight: 500,
-                        }}>
-                          {String(tag)}
-                        </span>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      {tagsList.map((tl, i) => (
+                        <div key={i}>
+                          <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: 4 }}>
+                            {tl.platform}
+                            <button className="btn-icon" onClick={() => copyToClipboard(tl.tags.join(' '))} title={`Copy ${tl.platform} Tags`} style={{ padding: 2, marginLeft: 8 }}>
+                              <Copy size={12} />
+                            </button>
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                            {tl.tags.map((tag: string, j: number) => (
+                              <span key={j} style={{
+                                background: 'rgba(124, 77, 255, 0.15)', color: '#d1bcff',
+                                border: '1px solid rgba(124,77,255,0.3)', padding: '4px 12px',
+                                borderRadius: 999, fontSize: '0.8rem', fontWeight: 500,
+                              }}>
+                                {String(tag)}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
                       ))}
                     </div>
                   </div>

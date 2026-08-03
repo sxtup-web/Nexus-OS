@@ -145,14 +145,15 @@ info "Input: 'Quiero 3 clips sobre IA para TikTok + YouTube URL'"
 info "Calling Brain (up to 120s if model is cold)..."
 
 RESP1=$(call_intent "Quiero 3 clips sobre inteligencia artificial para TikTok de este vídeo: https://www.youtube.com/watch?v=kYfNvmF0Bqw")
-STATUS1=$(json_field "$RESP1" "status")
+STATUS1=$(json_field "$RESP1" "parse_result")
 CONF1=$(json_field "$RESP1" "confidence")
 URL1=$(json_field "$RESP1" "brief.url")
+PLAN1=$(json_field "$RESP1" "execution_plan.agent_manifest.agents")
 
-if [ "$STATUS1" = "ready" ] && [ "${CONF1:-0}" -ge 50 ] && [ -n "$URL1" ] && [ "$URL1" != "None" ]; then
-  pass "Test 1 - Valid URL  (status=${STATUS1}, confidence=${CONF1})"
+if [ "$STATUS1" = "understood" ] && [ "${CONF1:-0}" -ge 50 ] && [ -n "$URL1" ] && [ "$URL1" != "None" ] && [ -n "$PLAN1" ]; then
+  pass "Test 1 - Valid URL  (parse_result=${STATUS1}, confidence=${CONF1})"
 else
-  fail "Test 1 - Valid URL  (got: status=${STATUS1}, confidence=${CONF1:-?}, url=${URL1:-missing})"
+  fail "Test 1 - Valid URL  (got: parse_result=${STATUS1}, confidence=${CONF1:-?}, url=${URL1:-missing}, plan=${PLAN1:-missing})"
 fi
 
 echo ""
@@ -161,14 +162,14 @@ info "Input: 'Hazme clips de motivación' (no URL)"
 info "Calling Brain..."
 
 RESP2=$(call_intent "Hazme clips de motivación")
-STATUS2=$(json_field "$RESP2" "status")
+STATUS2=$(json_field "$RESP2" "parse_result")
 CONF2=$(json_field "$RESP2" "confidence")
 MSG2=$(json_field "$RESP2" "clarification_msg")
 
-if [ "$STATUS2" = "clarify" ] && [ "${CONF2:-999}" -lt 50 ] && [ -n "$MSG2" ]; then
-  pass "Test 2 - Missing URL  (status=${STATUS2}, confidence=${CONF2}, clarification present)"
+if [ "$STATUS2" = "needs_clarification" ] && [ "${CONF2:-999}" -lt 50 ] && [ -n "$MSG2" ]; then
+  pass "Test 2 - Missing URL  (parse_result=${STATUS2}, confidence=${CONF2}, clarification present)"
 else
-  fail "Test 2 - Missing URL  (got: status=${STATUS2}, confidence=${CONF2:-?}, msg=${MSG2:-missing})"
+  fail "Test 2 - Missing URL  (got: parse_result=${STATUS2}, confidence=${CONF2:-?}, msg=${MSG2:-missing})"
 fi
 
 echo ""
@@ -181,13 +182,13 @@ RESP3=$(curl -s -m 5 \
   -H "Content-Type: application/json" \
   --cookie "token=${TOKEN}" \
   -d '{"intent": ""}')
-STATUS3=$(json_field "$RESP3" "status")
+STATUS3=$(json_field "$RESP3" "parse_result")
 HAS_META=$(echo "$RESP3" | python3 -c "import json,sys; d=json.load(sys.stdin); print('yes' if '_meta' in d else 'no')" 2>/dev/null || echo "no")
 
-if [ "$STATUS3" = "clarify" ] && [ "$HAS_META" = "no" ]; then
-  pass "Test 3 - Empty Input  (status=${STATUS3}, Brain not called [no _meta])"
+if [ "$STATUS3" = "needs_clarification" ] && [ "$HAS_META" = "no" ]; then
+  pass "Test 3 - Empty Input  (parse_result=${STATUS3}, Brain not called [no _meta])"
 else
-  fail "Test 3 - Empty Input  (got: status=${STATUS3}, brain_called=${HAS_META})"
+  fail "Test 3 - Empty Input  (got: parse_result=${STATUS3}, brain_called=${HAS_META})"
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────────────

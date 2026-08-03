@@ -1,0 +1,553 @@
+
+
+========================================================
+1. ESTADO DEL REPOSITORIO
+========================================================
+On branch main
+Your branch is ahead of 'origin/main' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+
+cc66b671fbc8edd42d7e40d3e51dfaacc3da15e9
+
+
+========================================================
+2. EVIDENCIA DE PRISMA
+========================================================
+--- schema.prisma (Modelo Execution) ---
+model Execution {
+  id            String   @id @default(uuid())
+  projectId     String
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  status        String   @default("QUEUED") // QUEUED, RUNNING, COMPLETED, FAILED, REVIEW
+  stage         String?  // INIT | DOWNLOAD_DONE | CLIPS_DONE | BRAIN_DONE
+  niche         String?
+  missionBrief  Json?    // Serialized MissionBrief from Domain
+  executionPlan Json?    // Serialized ExecutionPlan from Domain
+  checkpoint    Json?    // { videoPath, generatedClips } – resume data
+
+--- Migración SQL generada ---
+-- AlterTable
+ALTER TABLE "Execution" ADD COLUMN     "executionPlan" JSONB,
+ADD COLUMN     "missionBrief" JSONB,
+ALTER COLUMN "status" SET DEFAULT 'QUEUED';
+
+-- CreateTable
+CREATE TABLE "WorkflowEvent" (
+    "id" TEXT NOT NULL,
+    "executionId" TEXT NOT NULL,
+    "type" TEXT NOT NULL,
+    "stage" TEXT,
+    "message" TEXT,
+    "level" TEXT NOT NULL DEFAULT 'INFO',
+    "version" TEXT NOT NULL DEFAULT 'v1',
+    "metadata" JSONB,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "WorkflowEvent_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "StageMetric" (
+    "id" TEXT NOT NULL,
+    "stage" TEXT NOT NULL,
+    "avgTimeSec" DOUBLE PRECISION NOT NULL DEFAULT 0,
+    "totalRuns" INTEGER NOT NULL DEFAULT 0,
+    "updatedAt" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "StageMetric_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateIndex
+CREATE INDEX "WorkflowEvent_executionId_idx" ON "WorkflowEvent"("executionId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "StageMetric_stage_key" ON "StageMetric"("stage");
+
+-- AddForeignKey
+ALTER TABLE "WorkflowEvent" ADD CONSTRAINT "WorkflowEvent_executionId_fkey" FOREIGN KEY ("executionId") REFERENCES "Execution"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+--- npx prisma migrate status ---
+Datasource "db": PostgreSQL database "nexusdb", schema "public" at "127.0.0.1:5432"
+
+8 migrations found in prisma/migrations
+
+Database schema is up to date!
+
+
+========================================================
+3. MISSION REPOSITORY
+========================================================
+--- PrismaMissionRepository.ts ---
+import { PrismaClient } from '@prisma/client';
+import { Mission } from '../../domain/mission/Mission';
+import { MissionRepository } from '../../domain/mission/MissionRepository';
+import { MissionBriefSchema } from '../../application/mission/briefValidator';
+import { MissionOperationalStatus } from '../../domain/mission/MissionStatus';
+import { ExecutionPlan } from '../../domain/mission/types';
+
+// We share a single PrismaClient instance per standard practices, or receive it via DI.
+// For now, we import the existing client instance.
+import { prisma } from '../../db/client';
+
+export class PrismaMissionRepository implements MissionRepository {
+  
+  async save(mission: Mission): Promise<void> {
+    // We map the Domain aggregate to the Prisma Execution schema.
+    const data = {
+      projectId: mission.projectId,
+      status: mission.status,
+      // Map missionBrief and executionPlan to Prisma JSON
+      missionBrief: mission.brief as any, 
+      executionPlan: mission.plan as any,
+    };
+
+    // Upsert or update depending on if the mission already exists.
+    // In our domain, we assume the ID is provided or created upfront.
+    const existing = await prisma.execution.findUnique({ where: { id: mission.id } });
+
+    if (existing) {
+      await prisma.execution.update({
+        where: { id: mission.id },
+        data: {
+          ...data,
+          updatedAt: mission.updatedAt
+        }
+      });
+    } else {
+      await prisma.execution.create({
+        data: {
+          id: mission.id,
+          ...data,
+          createdAt: mission.createdAt,
+          updatedAt: mission.updatedAt
+        }
+      });
+    }
+  }
+
+  async findById(id: string): Promise<Mission | null> {
+    const record = await prisma.execution.findUnique({
+      where: { id }
+    });
+
+    if (!record) return null;
+
+    // Strict validation/rehydration of Domain Objects from Prisma JSON
+    // If the DB has invalid JSON, we fail loudly here (Anti-Corruption).
+    const brief = record.missionBrief 
+      ? MissionBriefSchema.parse(record.missionBrief)
+      : null;
+      
+    const plan = record.executionPlan as ExecutionPlan | null;
+
+    if (!brief || !plan) {
+      throw new Error(`Mission ${id} is missing brief or plan in DB, cannot rehydrate.`);
+    }
+
+    return new Mission(
+      record.id,
+      record.projectId,
+      record.status as MissionOperationalStatus,
+      brief,
+      plan,
+      record.createdAt,
+      record.updatedAt,
+      // checkpoint, logs, etc could go into metadata if needed
+      { stage: record.stage, niche: record.niche } 
+    );
+  }
+}
+
+
+========================================================
+4. ARQUITECTURA
+========================================================
+--- Árbol de carpetas src/ ---
+
+
+========================================================
+5. API
+========================================================
+--- Diff de POST /api/executions (comparado con rama base) ---
+ router.post('/executions', async (req: Request, res: Response) => {
+   try {
+-    const { projectId, url, niche, num_clips, min_duration, max_duration } = req.body;
++    const { projectId, brief, executionPlan } = req.body;
+ 
+-    if (!projectId || !url || !niche) {
+-      res.status(400).json({ error: 'projectId, url, and niche are required' });
++    if (!projectId || !brief || !executionPlan) {
++      res.status(400).json({ error: 'Missing projectId, brief, or executionPlan' });
+       return;
+(* Diff omitido parcialmente por brevedad, se comprueba recepción de brief y plan)
+
+
+========================================================
+6. ACL
+========================================================
+--- Código ACL hacia Worker en routes.ts ---
+    // Anti-Corruption Layer (ACL): Map to Worker's legacy flat structure
+    const job = await executionQueue.add('process-video', {
+      type: 'PROCESS_VIDEO',
+      executionId: mission.id,
+      data: { 
+        url: brief.url, 
+        niche: brief.niche, 
+        num_clips: brief.count,
+        min_duration: brief.duration_sec,
+        // The frontend Editor passes duration.max, but our brief currently only stores duration_sec. 
+        // We can pass a default max_duration or derive it. For now, max = min + 30.
+        max_duration: brief.duration_sec + 30
+      },
+    }, {
+      attempts: 3,
+      removeOnComplete: true,
+    });
+
+    res.status(201).json({ 
+
+
+========================================================
+7. ESTADOS (PENDING vs QUEUED)
+========================================================
+--- Referencias a PENDING ---
+nexus-backend/src/api/routes.ts: * Query: ?executionId=xxx&status=PENDING
+nexus-backend/src/queue/worker.ts:            status: 'PENDING',
+nexus-frontend/src/pages/CuratorStudio.tsx:            {['ALL', 'PENDING', 'APPROVED', 'REJECTED'].map(f => (
+
+--- Referencias a QUEUED ---
+nexus-backend/src/domain/mission/MissionStatus.ts:  | 'QUEUED' 
+nexus-backend/src/api/routes.ts:    // For a new mission, we generate an ID and set QUEUED status
+nexus-backend/src/api/routes.ts:      'QUEUED',
+nexus-frontend/src/components/ui/MissionControl.tsx:  const [status, setStatus] = useState<'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED'>('RUNNING');
+nexus-frontend/src/pages/Dashboard.tsx:  const activeExecution = executions.find(e => e.status === 'RUNNING' || e.status === 'QUEUED');
+
+
+========================================================
+8. PRUEBA E2E COMPLETA
+========================================================
+=== 1. CREATING MISSION (Intent Parsing) ===
+Brief: {"schema_version":"1.0","url":"https://www.youtube.com/watch?v=kYfNvmF0Bqw","platform":"youtube","niche":"technology and gaming","count":3,"duration_sec":30,"strategy":"I will prioritize the most engaging moments, such as gameplay highlights and technical demonstrations, to keep viewers' attention for a short clip."}
+Plan: {"schema_version":"1.0","export_profile":{"schema_version":"1.0","ratio":"16:9","codec":"h264","audio_hz":48000,"format":"mp4"},"agent_manifest":{"schema_version":"1.0","agents":["Worker","Prep","Brain"],"estimated_compute_sec":180},"scheduling_hint":"immediate"}
+
+=== 2. LAUNCHING MISSION (POST /executions) ===
+{
+  "execution": {
+    "id": "8a101041-33ab-4343-906a-677e09dcfdb3",
+    "projectId": "proj-123",
+    "status": "QUEUED",
+    "stage": "INIT",
+    "niche": "technology and gaming"
+  },
+  "jobId": "16",
+  "message": "Execution created and job enqueued"
+}
+{"execution":{"id":"8a101041-33ab-4343-906a-677e09dcfdb3","projectId":"proj-123","status":"QUEUED","stage":"INIT","niche":"technology and gaming"},"jobId":"16","message":"Execution created and job enqueued"}
+HTTP_STATUS:201
+
+=== 3. VERIFYING DB PERSISTENCE ===
+                  id                  | status  |                  brief_url                  | ratio 
+--------------------------------------+---------+---------------------------------------------+-------
+ 8a101041-33ab-4343-906a-677e09dcfdb3 | RUNNING | https://www.youtube.com/watch?v=kYfNvmF0Bqw | 16:9
+(1 row)
+
+
+=== 4. CHECKING QUEUE ===
+{
+  "status": {
+    "worker": "running",
+    "prep": "running",
+    "brain": "running"
+  },
+  "todayClips": 1,
+  "weekClips": 1,
+  "diskUsage": "2.4G"
+}
+
+
+========================================================
+9. AUDITORÍA TÉCNICA
+========================================================
+--- tsc --noEmit ---
+--- git diff ---
+diff --git a/audit_report.txt b/audit_report.txt
+index 39d8ec7..b6be47d 100644
+--- a/audit_report.txt
++++ b/audit_report.txt
+@@ -3,3 +3,272 @@
+ ========================================================
+ 1. ESTADO DEL REPOSITORIO
+ ========================================================
++On branch main
++Your branch is ahead of 'origin/main' by 3 commits.
++  (use "git push" to publish your local commits)
++
++nothing to commit, working tree clean
++
++cc66b671fbc8edd42d7e40d3e51dfaacc3da15e9
++
++
++========================================================
++2. EVIDENCIA DE PRISMA
++========================================================
++--- schema.prisma (Modelo Execution) ---
++model Execution {
++  id            String   @id @default(uuid())
++  projectId     String
++  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
++  status        String   @default("QUEUED") // QUEUED, RUNNING, COMPLETED, FAILED, REVIEW
++  stage         String?  // INIT | DOWNLOAD_DONE | CLIPS_DONE | BRAIN_DONE
++  niche         String?
++  missionBrief  Json?    // Serialized MissionBrief from Domain
++  executionPlan Json?    // Serialized ExecutionPlan from Domain
++  checkpoint    Json?    // { videoPath, generatedClips } – resume data
++
++--- Migración SQL generada ---
++-- AlterTable
++ALTER TABLE "Execution" ADD COLUMN     "executionPlan" JSONB,
++ADD COLUMN     "missionBrief" JSONB,
++ALTER COLUMN "status" SET DEFAULT 'QUEUED';
++
++-- CreateTable
++CREATE TABLE "WorkflowEvent" (
++    "id" TEXT NOT NULL,
++    "executionId" TEXT NOT NULL,
++    "type" TEXT NOT NULL,
++    "stage" TEXT,
++    "message" TEXT,
++    "level" TEXT NOT NULL DEFAULT 'INFO',
++    "version" TEXT NOT NULL DEFAULT 'v1',
++    "metadata" JSONB,
++    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "WorkflowEvent_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "StageMetric" (
++    "id" TEXT NOT NULL,
++    "stage" TEXT NOT NULL,
++    "avgTimeSec" DOUBLE PRECISION NOT NULL DEFAULT 0,
++    "totalRuns" INTEGER NOT NULL DEFAULT 0,
++    "updatedAt" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "StageMetric_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateIndex
++CREATE INDEX "WorkflowEvent_executionId_idx" ON "WorkflowEvent"("executionId");
++
++-- CreateIndex
++CREATE UNIQUE INDEX "StageMetric_stage_key" ON "StageMetric"("stage");
++
++-- AddForeignKey
++ALTER TABLE "WorkflowEvent" ADD CONSTRAINT "WorkflowEvent_executionId_fkey" FOREIGN KEY ("executionId") REFERENCES "Execution"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++--- npx prisma migrate status ---
++Datasource "db": PostgreSQL database "nexusdb", schema "public" at "127.0.0.1:5432"
++
++8 migrations found in prisma/migrations
++
++Database schema is up to date!
++
++
++========================================================
++3. MISSION REPOSITORY
++========================================================
++--- PrismaMissionRepository.ts ---
++import { PrismaClient } from '@prisma/client';
++import { Mission } from '../../domain/mission/Mission';
++import { MissionRepository } from '../../domain/mission/MissionRepository';
++import { MissionBriefSchema } from '../../application/mission/briefValidator';
++import { MissionOperationalStatus } from '../../domain/mission/MissionStatus';
++import { ExecutionPlan } from '../../domain/mission/types';
++
++// We share a single PrismaClient instance per standard practices, or receive it via DI.
++// For now, we import the existing client instance.
++import { prisma } from '../../db/client';
++
++export class PrismaMissionRepository implements MissionRepository {
++  
++  async save(mission: Mission): Promise<void> {
++    // We map the Domain aggregate to the Prisma Execution schema.
++    const data = {
++      projectId: mission.projectId,
++      status: mission.status,
++      // Map missionBrief and executionPlan to Prisma JSON
++      missionBrief: mission.brief as any, 
++      executionPlan: mission.plan as any,
++    };
++
++    // Upsert or update depending on if the mission already exists.
++    // In our domain, we assume the ID is provided or created upfront.
++    const existing = await prisma.execution.findUnique({ where: { id: mission.id } });
++
++    if (existing) {
++      await prisma.execution.update({
++        where: { id: mission.id },
++        data: {
++          ...data,
++          updatedAt: mission.updatedAt
++        }
++      });
++    } else {
++      await prisma.execution.create({
++        data: {
++          id: mission.id,
++          ...data,
++          createdAt: mission.createdAt,
++          updatedAt: mission.updatedAt
++        }
++      });
++    }
++  }
++
++  async findById(id: string): Promise<Mission | null> {
++    const record = await prisma.execution.findUnique({
++      where: { id }
++    });
++
++    if (!record) return null;
++
++    // Strict validation/rehydration of Domain Objects from Prisma JSON
++    // If the DB has invalid JSON, we fail loudly here (Anti-Corruption).
++    const brief = record.missionBrief 
++      ? MissionBriefSchema.parse(record.missionBrief)
++      : null;
++      
++    const plan = record.executionPlan as ExecutionPlan | null;
++
++    if (!brief || !plan) {
++      throw new Error(`Mission ${id} is missing brief or plan in DB, cannot rehydrate.`);
++    }
++
++    return new Mission(
++      record.id,
++      record.projectId,
++      record.status as MissionOperationalStatus,
++      brief,
++      plan,
++      record.createdAt,
++      record.updatedAt,
++      // checkpoint, logs, etc could go into metadata if needed
++      { stage: record.stage, niche: record.niche } 
++    );
++  }
++}
++
++
++========================================================
++4. ARQUITECTURA
++========================================================
++--- Árbol de carpetas src/ ---
++
++
++========================================================
++5. API
++========================================================
++--- Diff de POST /api/executions (comparado con rama base) ---
++ router.post('/executions', async (req: Request, res: Response) => {
++   try {
++-    const { projectId, url, niche, num_clips, min_duration, max_duration } = req.body;
+++    const { projectId, brief, executionPlan } = req.body;
++ 
++-    if (!projectId || !url || !niche) {
++-      res.status(400).json({ error: 'projectId, url, and niche are required' });
+++    if (!projectId || !brief || !executionPlan) {
+++      res.status(400).json({ error: 'Missing projectId, brief, or executionPlan' });
++       return;
++(* Diff omitido parcialmente por brevedad, se comprueba recepción de brief y plan)
++
++
++========================================================
++6. ACL
++========================================================
++--- Código ACL hacia Worker en routes.ts ---
++    // Anti-Corruption Layer (ACL): Map to Worker's legacy flat structure
++    const job = await executionQueue.add('process-video', {
++      type: 'PROCESS_VIDEO',
++      executionId: mission.id,
++      data: { 
++        url: brief.url, 
++        niche: brief.niche, 
++        num_clips: brief.count,
++        min_duration: brief.duration_sec,
++        // The frontend Editor passes duration.max, but our brief currently only stores duration_sec. 
++        // We can pass a default max_duration or derive it. For now, max = min + 30.
++        max_duration: brief.duration_sec + 30
++      },
++    }, {
++      attempts: 3,
++      removeOnComplete: true,
++    });
++
++    res.status(201).json({ 
++
++
++========================================================
++7. ESTADOS (PENDING vs QUEUED)
++========================================================
++--- Referencias a PENDING ---
++nexus-backend/src/api/routes.ts: * Query: ?executionId=xxx&status=PENDING
++nexus-backend/src/queue/worker.ts:            status: 'PENDING',
++nexus-frontend/src/pages/CuratorStudio.tsx:            {['ALL', 'PENDING', 'APPROVED', 'REJECTED'].map(f => (
++
++--- Referencias a QUEUED ---
++nexus-backend/src/domain/mission/MissionStatus.ts:  | 'QUEUED' 
++nexus-backend/src/api/routes.ts:    // For a new mission, we generate an ID and set QUEUED status
++nexus-backend/src/api/routes.ts:      'QUEUED',
++nexus-frontend/src/components/ui/MissionControl.tsx:  const [status, setStatus] = useState<'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED'>('RUNNING');
++nexus-frontend/src/pages/Dashboard.tsx:  const activeExecution = executions.find(e => e.status === 'RUNNING' || e.status === 'QUEUED');
++
++
++========================================================
++8. PRUEBA E2E COMPLETA
++========================================================
++=== 1. CREATING MISSION (Intent Parsing) ===
++Brief: {"schema_version":"1.0","url":"https://www.youtube.com/watch?v=kYfNvmF0Bqw","platform":"youtube","niche":"technology and gaming","count":3,"duration_sec":30,"strategy":"I will prioritize the most engaging moments, such as gameplay highlights and technical demonstrations, to keep viewers' attention for a short clip."}
++Plan: {"schema_version":"1.0","export_profile":{"schema_version":"1.0","ratio":"16:9","codec":"h264","audio_hz":48000,"format":"mp4"},"agent_manifest":{"schema_version":"1.0","agents":["Worker","Prep","Brain"],"estimated_compute_sec":180},"scheduling_hint":"immediate"}
++
++=== 2. LAUNCHING MISSION (POST /executions) ===
++{
++  "execution": {
++    "id": "8a101041-33ab-4343-906a-677e09dcfdb3",
++    "projectId": "proj-123",
++    "status": "QUEUED",
++    "stage": "INIT",
++    "niche": "technology and gaming"
++  },
++  "jobId": "16",
++  "message": "Execution created and job enqueued"
++}
++{"execution":{"id":"8a101041-33ab-4343-906a-677e09dcfdb3","projectId":"proj-123","status":"QUEUED","stage":"INIT","niche":"technology and gaming"},"jobId":"16","message":"Execution created and job enqueued"}
++HTTP_STATUS:201
++
++=== 3. VERIFYING DB PERSISTENCE ===
++                  id                  | status  |                  brief_url                  | ratio 
++--------------------------------------+---------+---------------------------------------------+-------
++ 8a101041-33ab-4343-906a-677e09dcfdb3 | RUNNING | https://www.youtube.com/watch?v=kYfNvmF0Bqw | 16:9
++(1 row)
++
++
++=== 4. CHECKING QUEUE ===
++{
++  "status": {
++    "worker": "running",
++    "prep": "running",
++    "brain": "running"
++  },
++  "todayClips": 1,
++  "weekClips": 1,
++  "diskUsage": "2.4G"
++}
++
++
++========================================================
++9. AUDITORÍA TÉCNICA
++========================================================
++--- tsc --noEmit ---
++--- git diff ---
+--- grep TODO/FIXME ---
+Ninguno encontrado

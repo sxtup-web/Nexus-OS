@@ -122,7 +122,9 @@ services:
     logging: *default-logging
 
   worker:
-    build: ./worker
+    build:
+      context: .
+      dockerfile: ./worker/Dockerfile
     container_name: worker
     restart: no
     env_file:
@@ -139,7 +141,9 @@ services:
     logging: *default-logging
 
   prep:
-    build: ./prep
+    build:
+      context: .
+      dockerfile: ./prep/Dockerfile
     container_name: prep
     restart: no
     env_file:
@@ -154,7 +158,9 @@ services:
     logging: *default-logging
 
   brain:
-    build: ./brain
+    build:
+      context: .
+      dockerfile: ./brain/Dockerfile
     container_name: brain
     restart: no
     ports:

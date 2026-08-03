@@ -3,7 +3,12 @@ import IORedis from 'ioredis';
 import dotenv from 'dotenv';
 import { wakeUpServices } from '../engine/dockerManager.js';
 import { prisma } from '../db/client.js';
+import { PrismaMissionRepository } from '../infrastructure/database/PrismaMissionRepository.js';
+import { MissionService } from '../application/mission/MissionService.js';
 import axios from 'axios';
+
+const missionRepo = new PrismaMissionRepository();
+const missionService = new MissionService(missionRepo);
 import axiosRetry from 'axios-retry';
 import { TelemetryService } from '../telemetry/index.js';
 
@@ -35,9 +40,12 @@ function stageGTE(current: string | null, target: string): boolean {
 }
 
 async function setStage(executionId: string, stage: string, extra?: Record<string, any>) {
+  const data: any = { stage };
+  if (extra) data.checkpoint = extra;
+  
   await prisma.execution.update({
     where: { id: executionId },
-    data: { stage, ...extra },
+    data,
   });
   
   await TelemetryService.publishEvent(executionId, {
@@ -47,25 +55,51 @@ async function setStage(executionId: string, stage: string, extra?: Record<strin
   });
 }
 
-async function logMsg(executionId: string, message: string, level: 'INFO'|'WARN'|'ERROR' = 'INFO') {
-  console.log(`[${executionId}] [${level}] ${message}`);
+import { Logger } from '../utils/logger.js';
+
+async function logMsg(executionId: string, message: string, level: 'INFO'|'WARN'|'ERROR' = 'INFO', requestId?: string) {
+  if (level === 'ERROR') {
+    Logger.error(message, { executionId, requestId });
+  } else {
+    Logger.info(message, { executionId, requestId });
+  }
+  
   await TelemetryService.publishEvent(executionId, {
     type: 'LOG_MESSAGE',
     message,
-    level
+    level,
+    requestId
   });
 }
 
 async function processJob(job: Job) {
-  const { type, data, executionId } = job.data;
-  await logMsg(executionId, `Starting job ${job.id}`);
+  const { type, data, executionId, requestId } = job.data;
+  await logMsg(executionId, `Starting job ${job.id}`, 'INFO', requestId);
 
   await wakeUpServices();
+  
+  let cancelInterval: any;
 
   try {
     const t0_job = Date.now();
+    
+    // Cancellation polling loop
+    const abortController = new AbortController();
+    
+    cancelInterval = setInterval(async () => {
+      try {
+        const ex = await prisma.execution.findUnique({ where: { id: executionId }, select: { status: true } });
+        if (ex?.status === 'CANCELLED') {
+          abortController.abort();
+          clearInterval(cancelInterval);
+        }
+      } catch (e) {}
+    }, 5000);
+
     if (type === 'PROCESS_VIDEO') {
-      const { url, niche, num_clips, min_duration, max_duration } = data;
+      const dto = data;
+      const url = dto.brief.url;
+      const niche = dto.brief.niche;
       
       const metrics: any = { totalTimeMs: 0, stages: {} };
 
@@ -77,10 +111,7 @@ async function processJob(job: Job) {
       const checkpoint = (execution.checkpoint ?? {}) as any;
 
       if (execution.status !== 'RUNNING') {
-        await prisma.execution.update({
-          where: { id: executionId },
-          data: { status: 'RUNNING' },
-        });
+        await missionService.updateExecutionStatus(executionId, 'RUNNING');
       }
 
       // ── PHASE 1 — DOWNLOAD ─────────────────────────────────────────────────
@@ -88,12 +119,12 @@ async function processJob(job: Job) {
       if (stageGTE(execution.stage, 'DOWNLOAD') && checkpoint.videoPath) {
         videoPath = checkpoint.videoPath;
         if (checkpoint.metrics) Object.assign(metrics, checkpoint.metrics);
-        await logMsg(executionId, `Skipping download, using ${videoPath}`);
+        await logMsg(executionId, `Skipping download, using ${videoPath}`, 'INFO', requestId);
       } else {
         await setStage(executionId, 'DOWNLOAD');
-        await logMsg(executionId, `Downloading video...`);
+        await logMsg(executionId, `Downloading video...`, 'INFO', requestId);
         const t_start_download = Date.now();
-        const downloadRes = await axios.post(`${WORKER_URL}/download`, { url, quality: '720' });
+        const downloadRes = await axios.post(`${WORKER_URL}/download`, { mission: dto }, { headers: { 'X-Request-ID': requestId }, timeout: 720000, signal: abortController.signal });
         await TelemetryService.recordStageDuration('DOWNLOAD', (Date.now() - t_start_download) / 1000);
         videoPath = downloadRes.data.video_path;
 
@@ -105,7 +136,7 @@ async function processJob(job: Job) {
           where: { id: executionId },
           data: { checkpoint: { ...checkpoint, videoPath, metrics } }
         });
-        await logMsg(executionId, `Download done → ${videoPath}`);
+        await logMsg(executionId, `Download done → ${videoPath}`, 'INFO', requestId);
       }
 
       await TelemetryService.publishEvent(executionId, { type: 'PROGRESS', data: { percent: 30 } });
@@ -116,18 +147,15 @@ async function processJob(job: Job) {
       if (stageGTE(execution.stage, 'CLIPPING') && checkpoint.generatedClips?.length) {
         generatedClips = checkpoint.generatedClips;
         if (checkpoint.metrics) Object.assign(metrics, checkpoint.metrics);
-        await logMsg(executionId, `Skipping clip generation (${generatedClips.length} clips)`);
+        await logMsg(executionId, `Skipping clip generation (${generatedClips.length} clips)`, 'INFO', requestId);
       } else {
         await setStage(executionId, 'CLIPPING');
-        await logMsg(executionId, `Generating clips from ${videoPath}...`);
+        await logMsg(executionId, `Generating clips from ${videoPath}...`, 'INFO', requestId);
         const t_start_clipping = Date.now();
         const clipsRes = await axios.post(`${WORKER_URL}/generate-clips`, {
+          mission: dto,
           video_path: videoPath,
-          num_clips: num_clips || 3,
-          niche,
-          min_duration: min_duration || 30,
-          max_duration: max_duration || 60,
-        });
+        }, { headers: { 'X-Request-ID': requestId }, timeout: 1200000, signal: abortController.signal });
         await TelemetryService.recordStageDuration('CLIPPING', (Date.now() - t_start_clipping) / 1000);
         generatedClips = clipsRes.data.clips;
 
@@ -140,55 +168,55 @@ async function processJob(job: Job) {
           where: { id: executionId },
           data: { checkpoint: { ...checkpoint, videoPath, generatedClips, metrics } }
         });
-        await logMsg(executionId, `Found ${generatedClips.length} potential viral clips.`);
+        await logMsg(executionId, `Found ${generatedClips.length} potential viral clips.`, 'INFO', requestId);
       }
 
       await TelemetryService.publishEvent(executionId, { type: 'PROGRESS', data: { percent: 50 } });
 
-      // ── PHASE 3 — PREP + BRAIN ─────────────────────────────────────────────
+      // ── PHASE 3 — PREP + BRAIN (PARALELO Y CON TOLERANCIA A FALLOS) ────────
       const processedIndices = new Set<number>(
         execution.clips.filter(c => c.clipIndex !== null).map(c => c.clipIndex as number)
       );
 
       const finalClips = [...execution.clips];
+      const CONCURRENCY = parseInt(process.env.CLIP_CONCURRENCY || '3');
 
-      for (const [index, clip] of generatedClips.entries()) {
+      const processClip = async (clip: any, index: number) => {
         if (processedIndices.has(index)) {
-          await logMsg(executionId, `Clip ${index + 1}/${generatedClips.length} already processed, skipping`);
-          continue;
+          await logMsg(executionId, `Clip ${index + 1}/${generatedClips.length} already processed, skipping`, 'INFO', requestId);
+          return { skipped: true, index };
         }
 
-        await setStage(executionId, 'PREP');
-        await logMsg(executionId, `Preparing audio/video for clip ${index + 1}/${generatedClips.length}...`);
+        await setStage(executionId, 'PREP_AND_BRAIN', { currentClipIndex: index });
+        await logMsg(executionId, `Processing Prep and Brain for clip ${index + 1}/${generatedClips.length}...`, 'INFO', requestId);
         
-        const t_start_prep = Date.now();
-        const prepRes = await axios.post(`${PREP_URL}/edit`, {
-          clip_path: clip.clip_path,
-          noise_reduction: true,
-          voice_clarity: true,
-          target_lufs: -14.0,
-        });
-        await TelemetryService.recordStageDuration('PREP', (Date.now() - t_start_prep) / 1000);
+        const t_start_par = Date.now();
+        const [prepRes, briefRes] = await Promise.all([
+          axios.post(`${PREP_URL}/edit`, {
+            mission: dto,
+            clip_path: clip.clip_path,
+            noise_reduction: true,
+            voice_clarity: true,
+            target_lufs: -14.0,
+          }, { headers: { 'X-Request-ID': requestId }, timeout: parseInt(process.env.TIMEOUT_PREP_MS || '600000'), signal: abortController.signal }),
+          axios.post(`${BRAIN_URL}/brief`, {
+            mission: dto,
+            clips: [clip],
+          }, { headers: { 'X-Request-ID': requestId }, timeout: parseInt(process.env.TIMEOUT_BRAIN_MS || '180000'), signal: abortController.signal })
+        ]);
+        
         const preppedPath = prepRes.data.output_path;
-
-        await setStage(executionId, 'BRAIN');
-        await logMsg(executionId, `Analyzing transcript and generating strategy for clip ${index + 1}...`);
-        
-        const t_start_brain = Date.now();
-        const briefRes = await axios.post(`${BRAIN_URL}/brief`, {
-          niche,
-          clips: [clip],
-        });
-        await TelemetryService.recordStageDuration('BRAIN', (Date.now() - t_start_brain) / 1000);
         const script    = briefRes.data.script;
         const hashtags  = briefRes.data.hashtags;
 
-        metrics.stages[`clip_${index}_prep`] = {
-          totalTimeSec: prepRes.data.processing_time_sec,
-          prepMetrics: prepRes.data.metrics
-        };
-        metrics.stages[`clip_${index}_brain`] = {
-          brainMetrics: briefRes.data.metrics
+        const clipMetrics = {
+          prep: {
+            totalTimeSec: prepRes.data.processing_time_sec,
+            prepMetrics: prepRes.data.metrics
+          },
+          brain: {
+            brainMetrics: briefRes.data.metrics
+          }
         };
 
         const savedClip = await prisma.clip.create({
@@ -203,10 +231,53 @@ async function processJob(job: Job) {
           },
         });
 
-        finalClips.push(savedClip);
+        return { savedClip, index, clipMetrics, skipped: false };
+      };
 
-        const progressPercent = 50 + Math.round(((index + 1) / generatedClips.length) * 50);
-        await TelemetryService.publishEvent(executionId, { type: 'PROGRESS', data: { percent: progressPercent } });
+      const clipBatches = [];
+      for (let i = 0; i < generatedClips.length; i += CONCURRENCY) {
+        clipBatches.push(generatedClips.slice(i, i + CONCURRENCY).map((c: any, idx: number) => ({ clip: c, originalIndex: i + idx })));
+      }
+
+      let totalProcessed = processedIndices.size;
+
+      for (const batch of clipBatches) {
+        const batchPromises = batch.map(async ({ clip, originalIndex }: { clip: any, originalIndex: number }): Promise<any> => {
+          try {
+            return await processClip(clip, originalIndex);
+          } catch (error: any) {
+            let errorMessage = error.message;
+            if (axios.isAxiosError(error) && error.response) {
+              errorMessage = `[Python Microservice Error ${error.response.status}] ${JSON.stringify(error.response.data)}`;
+            }
+            await logMsg(executionId, `Clip ${originalIndex + 1}/${generatedClips.length} failed: ${errorMessage}`, 'ERROR', requestId);
+            return { error: errorMessage, index: originalIndex, skipped: false };
+          }
+        });
+
+        const results = await Promise.all(batchPromises);
+
+        for (const res of results) {
+          if (!res.skipped && !res.error && res.savedClip) {
+            finalClips.push(res.savedClip);
+            metrics.stages[`clip_${res.index}_prep`] = res.clipMetrics?.prep;
+            metrics.stages[`clip_${res.index}_brain`] = res.clipMetrics?.brain;
+            totalProcessed++;
+          } else if (res.error) {
+            totalProcessed++; 
+            metrics.stages[`clip_${res.index}_error`] = res.error;
+          }
+        }
+
+        const progressPercent = 50 + Math.round((totalProcessed / generatedClips.length) * 50);
+        await TelemetryService.publishEvent(executionId, { type: 'PROGRESS', data: { percent: Math.min(100, progressPercent) } });
+      }
+      
+      const failedClipsCount = generatedClips.length - finalClips.length;
+      if (failedClipsCount > 0 && finalClips.length > 0) {
+          await logMsg(executionId, `${failedClipsCount} clips failed processing, but continuing with ${finalClips.length} successful ones.`, 'WARN', requestId);
+      } else if (finalClips.length === 0 && generatedClips.length > 0) {
+          throw new Error("All clips failed processing in Phase 3. Cannot continue.");
       }
 
       metrics.totalTimeMs = Date.now() - t0_job;
@@ -215,15 +286,14 @@ async function processJob(job: Job) {
       await prisma.execution.update({
         where: { id: executionId },
         data: {
-          status: 'COMPLETED',
-          stage: 'COMPLETE',
           logs: { message: 'Success', clipsCount: finalClips.length, metrics },
           checkpoint: { ...checkpoint, metrics }
         },
       });
+      await missionService.updateExecutionStatus(executionId, 'COMPLETED', 'COMPLETE');
 
       await setStage(executionId, 'COMPLETE');
-      await logMsg(executionId, `Processing complete. Generated ${finalClips.length} clips.`);
+      await logMsg(executionId, `Processing complete. Generated ${finalClips.length} clips.`, 'INFO', requestId);
 
       return { clipsCount: finalClips.length };
     }
@@ -231,26 +301,34 @@ async function processJob(job: Job) {
     let errorMessage = error.message;
     if (axios.isAxiosError(error) && error.response) {
       errorMessage = `[Python Microservice Error ${error.response.status}] ${JSON.stringify(error.response.data)}`;
+    } else if (error.name === 'AbortError' || error.message.includes('canceled')) {
+      errorMessage = 'Misión cancelada por el usuario.';
     }
     
-    await logMsg(executionId, `Job failed: ${errorMessage}`, 'ERROR');
+    await logMsg(executionId, `Job failed: ${errorMessage}`, 'ERROR', requestId);
     await TelemetryService.publishEvent(executionId, { type: 'ERROR', message: errorMessage });
     
     try {
-      await prisma.execution.update({
-        where: { id: executionId },
-        data: { status: 'FAILED', logs: { error: errorMessage, stack: error.stack } },
-      });
+      const ex = await prisma.execution.findUnique({ where: { id: executionId }, select: { status: true } });
+      if (ex?.status !== 'CANCELLED') {
+        await prisma.execution.update({
+          where: { id: executionId },
+          data: { logs: { error: errorMessage, stack: error.stack } },
+        });
+        await missionService.updateExecutionStatus(executionId, 'FAILED', undefined);
+      }
     } catch (dbError) {
       console.error(`Failed to write FAILED state to DB:`, dbError);
     }
     throw error;
+  } finally {
+    if (cancelInterval) clearInterval(cancelInterval);
   }
 }
 
 export const executionWorker = new Worker('nexus-executions', processJob, {
   connection,
-  concurrency: 2,
+  concurrency: parseInt(process.env.WORKER_CONCURRENCY || '2'),
 });
 
 executionWorker.on('completed', (job) => {
