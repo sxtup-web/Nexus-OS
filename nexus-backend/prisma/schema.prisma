@@ -1,116 +1,140 @@
-datasource db {
-  provider = "postgresql"
-}
-
 generator client {
   provider = "prisma-client-js"
 }
 
+datasource db {
+  provider = "postgresql"
+}
+
 model User {
-  id        String   @id @default(uuid())
-  email     String   @unique
+  id        String      @id @default(uuid())
+  email     String      @unique
   password  String
-  createdAt DateTime @default(now())
+  createdAt DateTime    @default(now())
+  workspaces Workspace[]
 }
 
 model Workspace {
-  id        String     @id @default(uuid())
+  id        String    @id @default(uuid())
   name      String
+  userId    String
+  createdAt DateTime  @default(now())
   projects  Project[]
-  createdAt DateTime   @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model Project {
-  id          String      @id @default(uuid())
-  name        String
-  workspaceId String
-  workspace   Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  missions    Mission[]
-  createdAt   DateTime    @default(now())
+  id            String         @id @default(uuid())
+  name          String
+  workspaceId   String
+  createdAt     DateTime       @default(now())
+  missions      Mission[]
+  conversations Conversation[]
+  workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 }
 
 model WorkflowTemplate {
   id          String   @id @default(uuid())
   name        String
-  description String?
-  config      Json
   createdAt   DateTime @default(now())
+  config      Json
+  description String?
   updatedAt   DateTime @updatedAt
 }
 
-// Single-row config table (always id = "singleton")
 model AppConfig {
-  id              String   @id @default("singleton")
-  ollamaUrl       String   @default("http://localhost:11434")
-  ollamaModel     String   @default("llama3")
-  cleanupDays     Int      @default(7)
-  updatedAt       DateTime @updatedAt
+  id          String   @id @default("singleton")
+  ollamaUrl   String   @default("http://localhost:11434")
+  ollamaModel String   @default("llama3")
+  cleanupDays Int      @default(7)
+  updatedAt   DateTime @updatedAt
 }
 
 model Mission {
   id                String      @id @default(uuid())
   projectId         String
-  project           Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  status            String      @default("QUEUED") // QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED
+  conversationId    String?
+  status            String      @default("QUEUED")
   missionBrief      Json?
   executionPlan     Json?
   activeExecutionId String?
-  executions        Execution[]
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
+  executions        Execution[]
+  project           Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  conversation      Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+}
+
+model Conversation {
+  id        String    @id @default(uuid())
+  projectId String
+  title     String    @default("Nueva Conversación")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  project   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  messages  ChatMessage[]
+  missions  Mission[]
+}
+
+model ChatMessage {
+  id             String       @id @default(uuid())
+  conversationId String
+  sender         String
+  content        String       @db.Text
+  createdAt      DateTime     @default(now())
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 }
 
 model Execution {
-  id          String   @id @default(uuid())
-  missionId   String
-  mission     Mission  @relation(fields: [missionId], references: [id], onDelete: Cascade)
-  attempt     Int      @default(1)
-  status      String   @default("PENDING") // PENDING, RUNNING, COMPLETED, FAILED, RETRYING
-  stage       String?
-  checkpoint  Json?
-  logs        Json?
-  workerId    String?
-  startedAt   DateTime?
-  finishedAt  DateTime?
-  clips       Clip[]
-  events      WorkflowEvent[]
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id         String          @id @default(uuid())
+  status     String          @default("PENDING")
+  logs       Json?
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+  stage      String?
+  checkpoint Json?
+  missionId  String
+  attempt    Int             @default(1)
+  finishedAt DateTime?
+  startedAt  DateTime?
+  workerId   String?
+  clips      Clip[]
+  mission    Mission         @relation(fields: [missionId], references: [id], onDelete: Cascade)
+  events     WorkflowEvent[]
 }
 
 model Clip {
   id          String    @id @default(uuid())
   executionId String
-  execution   Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
-  clipIndex   Int?      // 0-based index within the execution
   filePath    String
   viralScore  Float?
   hooks       Json?
   hashtags    Json?
-  status      String    @default("PENDING") // PENDING, APPROVED, REJECTED
+  status      String    @default("PENDING")
   createdAt   DateTime  @default(now())
+  clipIndex   Int?
+  execution   Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
 }
 
 model WorkflowEvent {
   id          String    @id @default(uuid())
   executionId String
-  execution   Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
-  type        String    // e.g. SNAPSHOT, STAGE_CHANGE, LOG_MESSAGE, WARN, ERROR
+  type        String
   stage       String?
   message     String?
   level       String    @default("INFO")
   version     String    @default("v1")
   metadata    Json?
   createdAt   DateTime  @default(now())
+  execution   Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
 
   @@index([executionId])
 }
 
 model StageMetric {
-  id          String   @id @default(uuid())
-  stage       String   @unique
-  avgTimeSec  Float    @default(0)
-  totalRuns   Int      @default(0)
-  updatedAt   DateTime @updatedAt
+  id         String   @id @default(uuid())
+  stage      String   @unique
+  avgTimeSec Float    @default(0)
+  totalRuns  Int      @default(0)
+  updatedAt  DateTime @updatedAt
 }
-

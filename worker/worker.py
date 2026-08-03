@@ -10,9 +10,28 @@ import sys, os, json, uuid, time, glob, shutil, re, subprocess
 from datetime import datetime
 from typing import Optional, List, Dict
 from concurrent.futures import ThreadPoolExecutor
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 import uvicorn
+from nexus_core.utils import request_id_ctx
+
+TIMEOUT_PROBE = int(os.getenv("TIMEOUT_PROBE", "30"))
+TIMEOUT_AUDIO = int(os.getenv("TIMEOUT_AUDIO", "30"))
+TIMEOUT_SILENCE = int(os.getenv("TIMEOUT_SILENCE", "60"))
+TIMEOUT_ENCODE = int(os.getenv("TIMEOUT_ENCODE", "600"))
+TIMEOUT_THUMB = int(os.getenv("TIMEOUT_THUMB", "15"))
+TIMEOUT_DOWNLOAD = int(os.getenv("TIMEOUT_DOWNLOAD", "660"))
+
+app = FastAPI()
+
+from fastapi.responses import JSONResponse
+from fastapi import Request
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    from nexus_core.utils import log
+    log(f"Unhandled exception in {request.url.path}: {exc}", "ERROR")
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 sys.stdout = sys.stderr
 
@@ -29,9 +48,15 @@ for d in [DOWNLOADS_DIR, CLIPS_DIR, TRANSCRIPTS_DIR, PREVIEWS_DIR]:
 JOBS: Dict[str, dict] = {}
 _pool = ThreadPoolExecutor(max_workers=2)
 
-from nexus_core.utils import log, detect_encoder, enc_params, ENC
+from nexus_core.utils import log, detect_encoder, enc_params, ENC, request_id_ctx
 from nexus_core.dto import MissionExecutionDto
 
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID", "")
+    request_id_ctx.set(req_id)
+    response = await call_next(request)
+    return response
 
 # ── WHISPER (carga única) ────────────────────────────────────────────
 _whisper_model = None
@@ -67,7 +92,7 @@ def video_info(path: str) -> dict:
         r = subprocess.run(
             ["ffprobe","-v","quiet","-print_format","json",
              "-show_format","-show_streams",path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=TIMEOUT_PROBE)
         d = json.loads(r.stdout)
         vs  = next((s for s in d.get("streams",[]) if s.get("codec_type")=="video"), {})
         aus = next((s for s in d.get("streams",[]) if s.get("codec_type")=="audio"), {})
@@ -117,23 +142,24 @@ def analyze_audio(path: str, n_segs: int = 20) -> List[dict]:
         for i in range(n_segs):
             start = i * seg_dur
             cmd = ["ffmpeg","-ss",str(round(start,2)),"-t",str(round(seg_dur,2)),
-                   "-i",path,"-af","astats=metadata=1:reset=1","-f","null","-"]
+                   "-i",path,"-vn","-af","astats=metadata=1:reset=1","-f","null","-"]
             r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=30)
+                               text=True, timeout=TIMEOUT_AUDIO)
             rms = 0.0; zcr = 0.0
             for line in r.stderr.split("\n"):
                 if "RMS level dB" in line:
                     try: rms = abs(float(line.split(":")[-1].strip()))
-                    except: pass
+                    except ValueError as e: log(f"Error parsing RMS: {e}", "DEBUG")
                 if "Zero crossings" in line:
                     try: zcr = float(line.split(":")[-1].strip())
-                    except: pass
+                    except ValueError as e: log(f"Error parsing ZCR: {e}", "DEBUG")
             speech = min(100.0, zcr * 45 + rms * 0.3)
             results.append({
                 "index":i,"start":round(start,2),
                 "end":round(start+seg_dur,2),
                 "energy":rms,"zcr":zcr,"speech":round(speech,1)
             })
+            log(f"Analizado segmento {i+1}/{n_segs}", "DEBUG")
         return results
     except Exception as e:
         log(f"analyze_audio error: {e}", "ERROR")
@@ -142,15 +168,16 @@ def analyze_audio(path: str, n_segs: int = 20) -> List[dict]:
 def detect_silences(path: str) -> List[dict]:
     try:
         r = subprocess.run(
-            ["ffmpeg","-i",path,"-af","silencedetect=n=-35dB:d=0.5","-f","null","-"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+            ["ffmpeg","-i",path,"-vn","-af","silencedetect=n=-35dB:d=0.5","-f","null","-"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=TIMEOUT_SILENCE)
         silences = []
         starts = re.findall(r"silence_start: ([\d.]+)", r.stderr)
         ends   = re.findall(r"silence_end: ([\d.]+)", r.stderr)
         for s,e in zip(starts,ends):
             silences.append({"start":float(s),"end":float(e)})
         return silences
-    except:
+    except Exception as e:
+        log(f"detect_silences error: {e}", "ERROR")
         return []
 
 # ── SCORING VIRAL MULTIMODAL ─────────────────────────────────────────
@@ -191,6 +218,24 @@ def score_segments(segs: List[dict], total: float, silences: List[dict],
 
     return sorted(scored, key=lambda x: x["viral_raw"], reverse=True)
 
+# ── VERIFICACIÓN DE SALIDA (FFPROBE) ─────────────────────────────────
+def is_valid_video(path: str) -> bool:
+    cmd = [
+        "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path
+    ]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=TIMEOUT_PROBE)
+        if r.returncode != 0:
+            return False
+        data = json.loads(r.stdout)
+        streams = data.get("streams", [])
+        has_video = any(s.get("codec_type") == "video" for s in streams)
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+        return has_video and has_audio
+    except Exception as e:
+        log(f"is_valid_video error: {e}", "DEBUG")
+        return False
+
 # ── ENCODE CLIP ──────────────────────────────────────────────────────
 def encode_clip(src: str, dst: str, start: float, dur: float,
                 w: int, h: int, normalize: bool = True) -> bool:
@@ -206,11 +251,17 @@ def encode_clip(src: str, dst: str, start: float, dur: float,
     )
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True, timeout=600)
+                           text=True, timeout=TIMEOUT_ENCODE)
         if r.returncode != 0:
             log(f"encode error: {r.stderr[-300:]}", "ERROR")
             return False
-        return os.path.exists(dst) and os.path.getsize(dst) > 1000
+        if not (os.path.exists(dst) and os.path.getsize(dst) > 1000):
+            log(f"encode error: file too small or missing", "ERROR")
+            return False
+        if not is_valid_video(dst):
+            log(f"encode error: invalid video (no audio/video streams)", "ERROR")
+            return False
+        return True
     except Exception as e:
         log(f"encode exception: {e}", "ERROR")
         return False
@@ -221,9 +272,10 @@ def extract_thumb(clip: str, dst: str) -> bool:
         t   = inf["duration"] * 0.25
         r   = subprocess.run(
             ["ffmpeg","-ss",str(t),"-i",clip,"-vframes","1","-q:v","2",dst,"-y"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT_THUMB)
         return r.returncode == 0 and os.path.exists(dst)
-    except:
+    except Exception as e:
+        log(f"extract_thumb error: {e}", "ERROR")
         return False
 
 def transcribe_video(path: str) -> Optional[str]:
@@ -240,7 +292,7 @@ def transcribe_video(path: str) -> Optional[str]:
         return srt
     except Exception as e:
         log(f"transcribe error: {e}", "ERROR")
-        return None
+        raise RuntimeError(f"Whisper transcription failed: {e}")
 
 def srt_to_text(srt_path: str) -> str:
     try:
@@ -249,11 +301,11 @@ def srt_to_text(srt_path: str) -> str:
         lines = []
         for line in content.split("\n"):
             l = line.strip()
-            if re.match(r"^\d+$",l) or "-->" in l or not l:
-                continue
+            if not l or l.isdigit() or "-->" in l: continue
             lines.append(l)
         return " ".join(lines)
-    except:
+    except Exception as e:
+        log(f"srt_to_text error: {e}", "ERROR")
         return ""
 
 # ── MOTOR DE CLIPS ───────────────────────────────────────────────────
@@ -344,50 +396,54 @@ def generate_clips_core(video_path: str, num_clips: int, min_dur: int,
                 s = sil["end"] + 0.08
                 break
 
-        dur = max_dur
-        if s + dur > total:
-            s   = max(8.0, total - dur - 2)
-        if s + dur > total:
-            dur = total - s - 1
-        if dur < min_dur:
-            log(f"Clip {rank+1}: duración insuficiente ({dur:.1f}s), omitiendo")
+        try:
+            dur = max_dur
+            if s + dur > total:
+                s   = max(8.0, total - dur - 2)
+            if s + dur > total:
+                dur = total - s - 1
+            if dur < min_dur:
+                log(f"Clip {rank+1}: duración insuficiente ({dur:.1f}s), omitiendo")
+                continue
+
+            # Score normalizado 60-99
+            raw   = seg.get("viral_raw", 60)
+            vscore = round(min(99, max(60, 60 + raw * 0.44)), 1)
+
+            fname = f"clip_{rank+1:02d}_score{int(vscore)}_{int(dur)}s_{out_id}.mp4"
+            fpath = os.path.join(out_dir, fname)
+
+            log(f"Cortando clip {rank+1} | start={s:.1f}s dur={dur:.1f}s score={vscore}")
+            ok = encode_clip(video_path, fpath, s, dur, w, h, normalize=True)
+            if not ok:
+                log(f"Clip {rank+1} encoding falló", "ERROR")
+                continue
+
+            size_mb = round(os.path.getsize(fpath)/(1024*1024), 2)
+
+            cd: dict = {
+                "clip_url":   fpath,
+                "url":        fpath,
+                "clip_path":  fpath,
+                "filename":   fname,
+                "duration_sec": round(dur, 2),
+                "viral_score":  vscore,
+                "score":        vscore,
+                "start_sec":    round(s, 2),
+                "size_mb":      size_mb,
+                "rank":         rank + 1,
+            }
+
+            # Thumbnail
+            tpath = fpath.replace(".mp4","_thumb.jpg")
+            if extract_thumb(fpath, tpath):
+                cd["thumbnail_path"] = tpath
+
+            clips.append(cd)
+            log(f"Clip {rank+1} OK: {size_mb}MB score={vscore}")
+        except Exception as exc:
+            log(f"Clip {rank+1} generó una excepción: {exc}", "ERROR")
             continue
-
-        # Score normalizado 60-99
-        raw   = seg.get("viral_raw", 60)
-        vscore = round(min(99, max(60, 60 + raw * 0.44)), 1)
-
-        fname = f"clip_{rank+1:02d}_score{int(vscore)}_{int(dur)}s_{out_id}.mp4"
-        fpath = os.path.join(out_dir, fname)
-
-        log(f"Cortando clip {rank+1} | start={s:.1f}s dur={dur:.1f}s score={vscore}")
-        ok = encode_clip(video_path, fpath, s, dur, w, h, normalize=True)
-        if not ok:
-            log(f"Clip {rank+1} encoding falló", "ERROR")
-            continue
-
-        size_mb = round(os.path.getsize(fpath)/(1024*1024), 2)
-
-        cd: dict = {
-            "clip_url":   fpath,
-            "url":        fpath,
-            "clip_path":  fpath,
-            "filename":   fname,
-            "duration_sec": round(dur, 2),
-            "viral_score":  vscore,
-            "score":        vscore,
-            "start_sec":    round(s, 2),
-            "size_mb":      size_mb,
-            "rank":         rank + 1,
-        }
-
-        # Thumbnail
-        tpath = fpath.replace(".mp4","_thumb.jpg")
-        if extract_thumb(fpath, tpath):
-            cd["thumbnail_path"] = tpath
-
-        clips.append(cd)
-        log(f"Clip {rank+1} OK: {size_mb}MB score={vscore}")
 
     t_encode_elapsed = round(time.time() - t_encode, 2)
 
@@ -428,7 +484,7 @@ def download_core(url: str, quality: str = "720", retries: int = 3) -> dict:
         try:
             t0 = time.time()
             r  = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=660)
+                                text=True, timeout=TIMEOUT_DOWNLOAD)
             elapsed = round(time.time()-t0, 1)
             if r.returncode == 0:
                 files = glob.glob(f"{out_dir}/*.mp4")
@@ -459,7 +515,8 @@ try:
         _limits = json.load(f)
         MIN_LIMITS = _limits.get("minDurationLimits", {"ge": 15, "le": 60, "default": 30})
         MAX_LIMITS = _limits.get("maxDurationLimits", {"ge": 20, "le": 180, "default": 60})
-except:
+except Exception as e:
+    log(f"Failed to load constraints: {e}", "WARNING")
     MIN_LIMITS = {"ge": 15, "le": 60, "default": 30}
     MAX_LIMITS = {"ge": 20, "le": 180, "default": 60}
 
@@ -498,7 +555,7 @@ def health():
     }
 
 @app.post("/download")
-async def download(req: DownloadReq):
+def download(req: DownloadReq):
     try:
         return download_core(req.mission.brief.url, req.quality or "720", req.max_retries or 3)
     except HTTPException: raise
@@ -506,22 +563,17 @@ async def download(req: DownloadReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/generate-clips")
-async def generate_clips(req: ClipsReq):
+def generate_clips(req: ClipsReq):
     if not os.path.exists(req.video_path):
         raise HTTPException(status_code=404, detail=f"Video no encontrado: {req.video_path}")
     t0 = time.time()
     try:
-        import asyncio
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            _pool,
-            lambda: generate_clips_core(
-                req.video_path,
-                req.mission.brief.count,
-                req.mission.brief.duration_sec,
-                req.mission.brief.duration_sec + 30,  # Max duration, just adding 30s as buffer for now
-                req.mission.brief.niche
-            )
+        result = generate_clips_core(
+            req.video_path,
+            req.mission.brief.count,
+            req.mission.brief.duration_sec,
+            req.mission.brief.duration_sec + 30,  # Max duration, just adding 30s as buffer for now
+            req.mission.brief.niche
         )
         elapsed = round(time.time()-t0, 1)
         return {
@@ -542,7 +594,7 @@ async def generate_clips(req: ClipsReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/cleanup")
-async def cleanup(req: CleanupReq):
+def cleanup(req: CleanupReq):
     cutoff  = time.time() - (req.max_age_days or 2) * 86400
     deleted = 0; freed = 0
     for base in [DOWNLOADS_DIR, CLIPS_DIR, PREVIEWS_DIR]:
@@ -559,7 +611,8 @@ async def cleanup(req: CleanupReq):
                                      if os.path.isfile(f))
                         shutil.rmtree(p)
                     deleted += 1
-            except: pass
+            except Exception as e:
+                log(f"cleanup error on {item}: {e}", "ERROR")
     return {"status":"ok","deleted":deleted,"freed_mb":round(freed/(1024*1024),2)}
 
 @app.get("/stats")

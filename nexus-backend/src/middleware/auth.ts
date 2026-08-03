@@ -1,6 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+  throw new Error("FATAL ERROR: JWT_SECRET environment variable is missing in production!");
+}
 const JWT_SECRET = process.env.JWT_SECRET || 'nexus-secret-key-for-dev';
 
 export function authMiddleware(req: Request, res: Response, next: NextFunction) {

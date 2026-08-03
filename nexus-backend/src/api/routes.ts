@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { prisma } from '../db/client';
 import { executionQueue } from '../queue';
 import { checkServicesStatus, wakeUpServices, sleepServices } from '../engine/dockerManager';
@@ -19,6 +19,80 @@ const missionRepo = new PrismaMissionRepository();
 const missionService = new MissionService(missionRepo);
 
 const router = Router();
+
+import { ForbiddenError, BadRequestError, NotFoundError } from '../utils/errors';
+
+/**
+ * Helper to assert project ownership by the current user
+ */
+async function assertProjectOwnership(projectId: string, userId: string) {
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    include: { workspace: true }
+  });
+
+  if (!project || project.workspace.userId !== userId) {
+    throw new ForbiddenError('Forbidden: You do not own this project');
+  }
+  return project;
+}
+
+/**
+ * Helper to assert workspace ownership by the current user
+ */
+async function assertWorkspaceOwnership(workspaceId: string, userId: string) {
+  const workspace = await prisma.workspace.findUnique({ where: { id: workspaceId } });
+  
+  if (!workspace || workspace.userId !== userId) {
+    throw new ForbiddenError('Forbidden: You do not own this workspace');
+  }
+  return workspace;
+}
+
+/**
+ * Helper to assert conversation ownership
+ */
+async function assertConversationOwnership(conversationId: string, userId: string) {
+  const conversation = await prisma.conversation.findUnique({
+    where: { id: conversationId },
+    include: { project: { include: { workspace: true } } }
+  });
+
+  if (!conversation || conversation.project.workspace.userId !== userId) {
+    throw new ForbiddenError('Forbidden: You do not own this conversation');
+  }
+  return conversation;
+}
+
+/**
+ * Helper to assert mission ownership
+ */
+async function assertMissionOwnership(missionId: string, userId: string) {
+  const mission = await prisma.mission.findUnique({
+    where: { id: missionId },
+    include: { project: { include: { workspace: true } } }
+  });
+
+  if (!mission || mission.project.workspace.userId !== userId) {
+    throw new ForbiddenError('Forbidden: You do not own this mission');
+  }
+  return mission;
+}
+
+/**
+ * Helper to assert clip ownership
+ */
+async function assertClipOwnership(clipId: string, userId: string) {
+  const clip = await prisma.clip.findUnique({
+    where: { id: clipId },
+    include: { execution: { include: { mission: { include: { project: { include: { workspace: true } } } } } } }
+  });
+
+  if (!clip || clip.execution.mission.project.workspace.userId !== userId) {
+    throw new ForbiddenError('Forbidden: You do not own this clip');
+  }
+  return clip;
+}
 
 const BRAIN_URL = process.env.BRAIN_URL || 'http://brain:8002';
 const SHARED_DIR = process.env.SHARED_DIR || path.join(__dirname, '../../../../shared');
@@ -45,7 +119,7 @@ try {
  * Body: { intent: string }
  * Response: { status: "ready"|"clarify", confidence: number, brief?: object, clarification_msg?: string }
  */
-router.post('/chat/intent', async (req: Request, res: Response) => {
+router.post('/chat/intent', async (req: Request, res: Response, next: NextFunction) => {
   const { intent } = req.body;
 
   // Guard: never call LLM with an empty string
@@ -127,13 +201,12 @@ router.post('/chat/intent', async (req: Request, res: Response) => {
  * POST /api/missions
  * Canonical endpoint to create a new mission.
  */
-router.post('/missions', async (req: Request, res: Response) => {
+router.post('/missions', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { projectId, brief, executionPlan, conversationId } = req.body;
 
     if (!projectId || !brief || !executionPlan) {
-      res.status(400).json({ error: 'Missing projectId, brief, or executionPlan' });
-      return;
+      throw new BadRequestError('Missing projectId, brief, or executionPlan');
     }
 
     let validBrief;
@@ -143,6 +216,9 @@ router.post('/missions', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Invalid mission brief', details: e.errors || e.message });
       return;
     }
+
+    const userId = (req as any).user.id;
+    await assertProjectOwnership(projectId, userId);
 
     const { mission, jobId } = await missionService.createMission(projectId, validBrief, executionPlan);
 
@@ -164,8 +240,7 @@ router.post('/missions', async (req: Request, res: Response) => {
       message: 'Mission created and execution enqueued' 
     });
   } catch (error: any) {
-    console.error('Error creating mission:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -173,13 +248,12 @@ router.post('/missions', async (req: Request, res: Response) => {
  * POST /api/executions
  * @deprecated Use /api/missions instead. Kept for backward compatibility.
  */
-router.post('/executions', async (req: Request, res: Response) => {
+router.post('/executions', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { projectId, brief, executionPlan } = req.body;
 
     if (!projectId || !brief || !executionPlan) {
-      res.status(400).json({ error: 'Missing projectId, brief, or executionPlan' });
-      return;
+      throw new BadRequestError('Missing projectId, brief, or executionPlan');
     }
 
     const { mission, jobId } = await missionService.createMission(projectId, brief, executionPlan);
@@ -197,8 +271,7 @@ router.post('/executions', async (req: Request, res: Response) => {
       message: 'Execution created and job enqueued' 
     });
   } catch (error: any) {
-    console.error('Error creating execution:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -206,8 +279,11 @@ router.post('/executions', async (req: Request, res: Response) => {
  * POST /api/missions/:id/retry
  * Retries a failed mission.
  */
-router.post('/missions/:id/retry', async (req: Request, res: Response) => {
+router.post('/missions/:id/retry', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertMissionOwnership(req.params.id as string, userId);
+
     const { mission, jobId } = await missionService.retryMission(req.params.id as string);
 
     res.status(201).json({ 
@@ -220,8 +296,32 @@ router.post('/missions/:id/retry', async (req: Request, res: Response) => {
       message: 'Mission retry initiated' 
     });
   } catch (error: any) {
-    console.error('Error retrying mission:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
+  }
+});
+
+/**
+ * POST /api/missions/:id/cancel
+ * Cancels a running mission.
+ */
+router.post('/missions/:id/cancel', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = (req as any).user.id;
+    await assertMissionOwnership(req.params.id as string, userId);
+
+    await prisma.mission.update({
+      where: { id: req.params.id as string },
+      data: { status: 'CANCELLED' }
+    });
+    
+    await prisma.execution.updateMany({
+      where: { missionId: req.params.id as string },
+      data: { status: 'CANCELLED' }
+    });
+
+    res.json({ message: 'Mission cancelled successfully' });
+  } catch (error: any) {
+    next(error);
   }
 });
 
@@ -230,10 +330,19 @@ router.post('/missions/:id/retry', async (req: Request, res: Response) => {
  * List all executions, optionally filtered by projectId.
  * Query: ?projectId=xxx
  */
-router.get('/executions', async (req: Request, res: Response) => {
+router.get('/executions', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
     const { projectId } = req.query;
-    const where = projectId ? { projectId: projectId as string } : {};
+    
+    if (projectId) {
+      await assertProjectOwnership(projectId as string, userId);
+    }
+    
+    const where: any = {
+      project: { workspace: { userId } }
+    };
+    if (projectId) where.projectId = projectId as string;
 
     const missions = await prisma.mission.findMany({
       where,
@@ -246,14 +355,12 @@ router.get('/executions', async (req: Request, res: Response) => {
       orderBy: { createdAt: 'desc' },
     });
 
-    // Map to old Execution structure for frontend compatibility
     const formatted = missions.map(m => {
-      // Find the active execution or the latest one
       const activeExec = m.executions.find(e => e.id === m.activeExecutionId) || m.executions[0];
       return {
         id: m.id,
         projectId: m.projectId,
-        status: m.status, // Mission status
+        status: m.status,
         stage: activeExec?.stage || 'INIT',
         niche: m.missionBrief ? (m.missionBrief as any).niche : undefined,
         createdAt: m.createdAt,
@@ -263,8 +370,7 @@ router.get('/executions', async (req: Request, res: Response) => {
 
     res.json(formatted);
   } catch (error: any) {
-    console.error('Error listing executions:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -272,37 +378,40 @@ router.get('/executions', async (req: Request, res: Response) => {
  * GET /api/executions/:id
  * Get a single execution with its clips.
  */
-router.get('/executions/:id', async (req: Request, res: Response) => {
+router.get('/executions/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const mission = await prisma.mission.findUnique({
+    const userId = (req as any).user.id;
+    const mission = await assertMissionOwnership(req.params.id as string, userId);
+    
+    // We already have the mission, but we need the clips and executions. 
+    // Let's refetch with the exact includes we need.
+    const fullMission = await prisma.mission.findUnique({
       where: { id: req.params.id as string },
       include: { executions: { include: { clips: true }, orderBy: { createdAt: 'desc' } } },
     });
 
-    if (!mission) {
-      res.status(404).json({ error: 'Execution not found' });
-      return;
+    if (!fullMission) {
+      throw new NotFoundError('Execution not found');
     }
 
-    const activeExec = mission.executions.find(e => e.id === mission.activeExecutionId) || mission.executions[0];
+    const activeExec = fullMission.executions.find(e => e.id === fullMission.activeExecutionId) || fullMission.executions[0];
     const formatted = {
-      id: mission.id,
-      projectId: mission.projectId,
-      status: mission.status,
+      id: fullMission.id,
+      projectId: fullMission.projectId,
+      status: fullMission.status,
       stage: activeExec?.stage || 'INIT',
-      niche: mission.missionBrief ? (mission.missionBrief as any).niche : undefined,
-      createdAt: mission.createdAt,
+      niche: fullMission.missionBrief ? (fullMission.missionBrief as any).niche : undefined,
+      createdAt: fullMission.createdAt,
       clips: activeExec?.clips || [],
-      missionBrief: mission.missionBrief,
-      executionPlan: mission.executionPlan,
+      missionBrief: fullMission.missionBrief,
+      executionPlan: fullMission.executionPlan,
       logs: activeExec?.logs || null,
       checkpoint: activeExec?.checkpoint || null
     };
 
     res.json(formatted);
   } catch (error: any) {
-    console.error('Error fetching execution:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -312,16 +421,18 @@ import { TelemetryService } from '../telemetry/index.js';
  * GET /api/workflows/:id/events
  * Server-Sent Events (SSE) endpoint for live telemetry.
  */
-router.get('/workflows/:id/events', async (req: Request, res: Response) => {
-  const executionId = req.params.id as string;
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  // Send an initial SNAPSHOT event
+router.get('/workflows/:id/events', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    const executionId = req.params.id as string;
+    await assertMissionOwnership(executionId, userId);
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    // Send an initial SNAPSHOT event
     const mission = await prisma.mission.findUnique({
       where: { id: executionId },
       include: { executions: { include: { clips: { orderBy: { clipIndex: 'asc' } } } } },
@@ -344,19 +455,19 @@ router.get('/workflows/:id/events', async (req: Request, res: Response) => {
       };
       res.write(`data: ${JSON.stringify(snapshotEvent)}\n\n`);
     }
-  } catch (err) {
-    console.error(`[SSE] Error sending snapshot for ${executionId}:`, err);
+
+    // Subscribe to live events
+    const unsubscribe = TelemetryService.subscribe(executionId, (event) => {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    });
+
+    req.on('close', () => {
+      console.log(`[SSE] Client disconnected from workflow ${executionId}`);
+      unsubscribe();
+    });
+  } catch (err: any) {
+    next(err);
   }
-
-  // Subscribe to live events
-  const unsubscribe = TelemetryService.subscribe(executionId, (event) => {
-    res.write(`data: ${JSON.stringify(event)}\n\n`);
-  });
-
-  req.on('close', () => {
-    console.log(`[SSE] Client disconnected from workflow ${executionId}`);
-    unsubscribe();
-  });
 });
 
 
@@ -367,10 +478,16 @@ router.get('/workflows/:id/events', async (req: Request, res: Response) => {
  * List all clips, optionally filtered by executionId or status.
  * Query: ?executionId=xxx&status=PENDING
  */
-router.get('/clips', async (req: Request, res: Response) => {
+router.get('/clips', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
     const { executionId, status } = req.query;
-    const where: any = {};
+    
+    // We only fetch clips belonging to the user
+    const where: any = {
+      execution: { mission: { project: { workspace: { userId } } } }
+    };
+    
     if (executionId) {
       where.OR = [
         { executionId: executionId as string },
@@ -387,8 +504,7 @@ router.get('/clips', async (req: Request, res: Response) => {
 
     res.json(clips);
   } catch (error: any) {
-    console.error('Error listing clips:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -396,16 +512,18 @@ router.get('/clips', async (req: Request, res: Response) => {
  * PATCH /api/clips/:id/approve
  * Approve a clip for publishing.
  */
-router.patch('/clips/:id/approve', async (req: Request, res: Response) => {
+router.patch('/clips/:id/approve', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertClipOwnership(req.params.id as string, userId);
+
     const clip = await prisma.clip.update({
       where: { id: req.params.id as string },
       data: { status: 'APPROVED' },
     });
     res.json(clip);
   } catch (error: any) {
-    console.error('Error approving clip:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -413,16 +531,18 @@ router.patch('/clips/:id/approve', async (req: Request, res: Response) => {
  * PATCH /api/clips/:id/reject
  * Reject a clip.
  */
-router.patch('/clips/:id/reject', async (req: Request, res: Response) => {
+router.patch('/clips/:id/reject', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertClipOwnership(req.params.id as string, userId);
+
     const clip = await prisma.clip.update({
       where: { id: req.params.id as string },
       data: { status: 'REJECTED' },
     });
     res.json(clip);
   } catch (error: any) {
-    console.error('Error rejecting clip:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -432,13 +552,21 @@ router.patch('/clips/:id/reject', async (req: Request, res: Response) => {
  * GET /api/jobs/:jobId
  * Get BullMQ job status and progress.
  */
-router.get('/jobs/:jobId', async (req: Request, res: Response) => {
+router.get('/jobs/:jobId', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const job = await executionQueue.getJob(req.params.jobId as string);
 
     if (!job) {
-      res.status(404).json({ error: 'Job not found' });
-      return;
+      throw new NotFoundError('Job not found');
+    }
+
+    const userId = (req as any).user.id;
+    // Job data usually contains missionId or projectId depending on how it was queued
+    // But safely, let's check if there is a missionId to authorize against
+    if (job.data?.missionId) {
+      await assertMissionOwnership(job.data.missionId, userId);
+    } else if (job.data?.projectId) {
+      await assertProjectOwnership(job.data.projectId, userId);
     }
 
     const state = await job.getState();
@@ -452,8 +580,7 @@ router.get('/jobs/:jobId', async (req: Request, res: Response) => {
       processedOn: job.processedOn,
     });
   } catch (error: any) {
-    console.error('Error fetching job status:', error);
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -462,9 +589,11 @@ router.get('/jobs/:jobId', async (req: Request, res: Response) => {
 /**
  * GET /api/projects
  */
-router.get('/projects', async (_req: Request, res: Response) => {
+router.get('/projects', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
     const projects = await prisma.project.findMany({
+      where: { workspace: { userId } },
       include: { missions: { select: { id: true, status: true, createdAt: true } } },
       orderBy: { createdAt: 'desc' },
     });
@@ -478,36 +607,42 @@ router.get('/projects', async (_req: Request, res: Response) => {
     });
     res.json(formatted);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * POST /api/projects
  */
-router.post('/projects', async (req: Request, res: Response) => {
+router.post('/projects', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { name, workspaceId } = req.body;
     if (!name || !workspaceId) {
-      res.status(400).json({ error: 'name and workspaceId are required' });
-      return;
+      throw new BadRequestError('name and workspaceId are required');
     }
+    
+    const userId = (req as any).user.id;
+    await assertWorkspaceOwnership(workspaceId, userId);
+
     const project = await prisma.project.create({ data: { name, workspaceId } });
     res.status(201).json(project);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * DELETE /api/projects/:id
  */
-router.delete('/projects/:id', async (req: Request, res: Response) => {
+router.delete('/projects/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertProjectOwnership(req.params.id as string, userId);
+
     await prisma.project.delete({ where: { id: req.params.id as string } });
     res.json({ success: true });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -516,44 +651,49 @@ router.delete('/projects/:id', async (req: Request, res: Response) => {
 /**
  * GET /api/workspaces
  */
-router.get('/workspaces', async (_req: Request, res: Response) => {
+router.get('/workspaces', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
     const workspaces = await prisma.workspace.findMany({
+      where: { userId },
       include: { projects: true },
       orderBy: { createdAt: 'desc' },
     });
     res.json(workspaces);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * POST /api/workspaces
  */
-router.post('/workspaces', async (req: Request, res: Response) => {
+router.post('/workspaces', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { name } = req.body;
     if (!name) {
-      res.status(400).json({ error: 'name is required' });
-      return;
+      throw new BadRequestError('name is required');
     }
-    const workspace = await prisma.workspace.create({ data: { name } });
+    const userId = (req as any).user.id;
+    const workspace = await prisma.workspace.create({ data: { name, userId } });
     res.status(201).json(workspace);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * DELETE /api/workspaces/:id
  */
-router.delete('/workspaces/:id', async (req: Request, res: Response) => {
+router.delete('/workspaces/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertWorkspaceOwnership(req.params.id as string, userId);
+
     await prisma.workspace.delete({ where: { id: req.params.id as string } });
     res.json({ success: true });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -562,12 +702,12 @@ router.delete('/workspaces/:id', async (req: Request, res: Response) => {
 /**
  * GET /api/services/status
  */
-router.get('/services/status', async (_req: Request, res: Response) => {
+router.get('/services/status', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const status = await checkServicesStatus();
     res.json(status);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -576,69 +716,68 @@ router.get('/services/status', async (_req: Request, res: Response) => {
 /**
  * GET /api/templates
  */
-router.get('/templates', async (_req: Request, res: Response) => {
+router.get('/templates', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const templates = await prisma.workflowTemplate.findMany({
       orderBy: { createdAt: 'desc' },
     });
     res.json(templates);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * POST /api/templates
  */
-router.post('/templates', async (req: Request, res: Response) => {
+router.post('/templates', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { name, config } = req.body;
     if (!name || !config) {
-      res.status(400).json({ error: 'name and config are required' });
-      return;
+      throw new BadRequestError('name and config are required');
     }
     const template = await prisma.workflowTemplate.create({ data: { name, config } });
     res.status(201).json(template);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * DELETE /api/templates/:id
  */
-router.delete('/templates/:id', async (req: Request, res: Response) => {
+router.delete('/templates/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     await prisma.workflowTemplate.delete({ where: { id: req.params.id as string } });
     res.json({ success: true });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * POST /api/services/wake
  */
-router.post('/services/wake', async (_req: Request, res: Response) => {
+router.post('/services/wake', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     await wakeUpServices();
     const status = await checkServicesStatus();
     res.json({ message: 'Services woken up', status });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * POST /api/services/sleep
  */
-router.post('/services/sleep', async (_req: Request, res: Response) => {
+router.post('/services/sleep', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     await sleepServices();
     const status = await checkServicesStatus();
     res.json({ message: 'Services put to sleep', status });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -649,7 +788,7 @@ import { exec } from 'child_process';
 /**
  * GET /api/system/dashboard
  */
-router.get('/system/dashboard', async (_req: Request, res: Response) => {
+router.get('/system/dashboard', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const status = await checkServicesStatus();
     
@@ -678,14 +817,14 @@ router.get('/system/dashboard', async (_req: Request, res: Response) => {
 
     res.json({ status, todayClips, weekClips, diskUsage });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * GET /api/system/insights
  */
-router.get('/system/insights', async (_req: Request, res: Response) => {
+router.get('/system/insights', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const missions = await prisma.mission.findMany({
       include: { executions: { include: { clips: { select: { viralScore: true } } } } },
@@ -719,7 +858,7 @@ router.get('/system/insights', async (_req: Request, res: Response) => {
 
     res.json(results);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -734,7 +873,7 @@ const unlink = promisify(fs.unlink);
  * GET /api/config
  * Returns the singleton AppConfig row (creates it with defaults if missing).
  */
-router.get('/config', async (_req: Request, res: Response) => {
+router.get('/config', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const config = await prisma.appConfig.upsert({
       where: { id: 'singleton' },
@@ -743,7 +882,7 @@ router.get('/config', async (_req: Request, res: Response) => {
     });
     res.json(config);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -752,7 +891,7 @@ router.get('/config', async (_req: Request, res: Response) => {
  * Update Ollama URL/model and/or cleanup days.
  * Body: { ollamaUrl?, ollamaModel?, cleanupDays? }
  */
-router.put('/config', async (req: Request, res: Response) => {
+router.put('/config', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { ollamaUrl, ollamaModel, cleanupDays } = req.body;
     const data: Record<string, any> = {};
@@ -767,7 +906,7 @@ router.put('/config', async (req: Request, res: Response) => {
     });
     res.json(config);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -775,7 +914,7 @@ router.put('/config', async (req: Request, res: Response) => {
  * POST /api/system/cleanup
  * Deletes files in /shared older than cleanupDays (recursive, flat dirs).
  */
-router.post('/system/cleanup', async (_req: Request, res: Response) => {
+router.post('/system/cleanup', async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const config = await prisma.appConfig.upsert({
       where: { id: 'singleton' },
@@ -823,7 +962,7 @@ router.post('/system/cleanup', async (_req: Request, res: Response) => {
     
     res.json({ deletedFiles: deleted, deletedExecutions: dbDeleted.count, cleanupDays: config.cleanupDays, sharedDir });
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -832,8 +971,11 @@ router.post('/system/cleanup', async (_req: Request, res: Response) => {
 /**
  * GET /api/projects/:projectId/conversations
  */
-router.get('/projects/:projectId/conversations', async (req: Request, res: Response) => {
+router.get('/projects/:projectId/conversations', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertProjectOwnership(req.params.projectId as string, userId);
+
     const conversations = await prisma.conversation.findMany({
       where: { projectId: req.params.projectId as string },
       orderBy: { updatedAt: 'desc' },
@@ -846,16 +988,18 @@ router.get('/projects/:projectId/conversations', async (req: Request, res: Respo
     });
     res.json(conversations);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * POST /api/projects/:projectId/conversations
  */
-router.post('/projects/:projectId/conversations', async (req: Request, res: Response) => {
-  console.log("Conversation endpoint reached. projectId:", req.params.projectId as string);
+router.post('/projects/:projectId/conversations', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertProjectOwnership(req.params.projectId as string, userId);
+
     const { title } = req.body;
     const conversation = await prisma.conversation.create({
       data: {
@@ -865,56 +1009,62 @@ router.post('/projects/:projectId/conversations', async (req: Request, res: Resp
     });
     res.status(201).json(conversation);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * GET /api/conversations/:id
  */
-router.get('/conversations/:id', async (req: Request, res: Response) => {
+router.get('/conversations/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const conversation = await prisma.conversation.findUnique({
+    const userId = (req as any).user.id;
+    const conversation = await assertConversationOwnership(req.params.id as string, userId);
+    
+    // We already have the basic conversation from the assert, but we need the includes:
+    const fullConversation = await prisma.conversation.findUnique({
       where: { id: req.params.id as string },
       include: {
         messages: { orderBy: { createdAt: 'asc' } },
         missions: { orderBy: { createdAt: 'desc' } }
       }
     });
-    if (!conversation) {
-      res.status(404).json({ error: 'Conversation not found' });
-      return;
-    }
-    res.json(conversation);
+    
+    res.json(fullConversation);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * GET /api/conversations/:id/messages
  */
-router.get('/conversations/:id/messages', async (req: Request, res: Response) => {
+router.get('/conversations/:id/messages', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertConversationOwnership(req.params.id as string, userId);
+
     const messages = await prisma.chatMessage.findMany({
       where: { conversationId: req.params.id as string },
       orderBy: { createdAt: 'asc' }
     });
     res.json(messages);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
 /**
  * POST /api/conversations/:id/messages
  */
-router.post('/conversations/:id/messages', async (req: Request, res: Response) => {
+router.post('/conversations/:id/messages', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = (req as any).user.id;
+    await assertConversationOwnership(req.params.id as string, userId);
+
     const { sender, content } = req.body;
     if (!sender || !content) {
-      res.status(400).json({ error: 'sender and content are required' });
-      return;
+      throw new BadRequestError('sender and content are required');
     }
     
     const message = await prisma.chatMessage.create({
@@ -932,7 +1082,7 @@ router.post('/conversations/:id/messages', async (req: Request, res: Response) =
     
     res.status(201).json(message);
   } catch (error: any) {
-    res.status(500).json({ error: error.message });
+    next(error);
   }
 });
 
@@ -940,28 +1090,35 @@ router.post('/conversations/:id/messages', async (req: Request, res: Response) =
  * GET /api/missions/:id/events
  * Server-Sent Events (SSE) endpoint for real-time mission progress.
  */
-router.get('/missions/:id/events', async (req: Request, res: Response) => {
-  console.log("[SSE] Cliente conectado:", req.params.id);
-  const missionId = req.params.id as string;
+router.get('/missions/:id/events', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = (req as any).user.id;
+    const missionId = req.params.id as string;
+    await assertMissionOwnership(missionId, userId);
 
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
+    console.log("[SSE] Cliente conectado:", missionId);
 
-  console.log(`[SSE] A punto de hacer res.write() inicial para: ${missionId}`);
-  res.write(`data: ${JSON.stringify({ type: 'CONNECTED', message: 'SSE Connection Established' })}\n\n`);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
 
-  const unsubscribe = TelemetryService.subscribe(missionId, (event) => {
-    console.log(`[SSE] A punto de hacer res.write() evento ${event.type} para: ${missionId}`);
-    res.write(`data: ${JSON.stringify(event)}\n\n`);
-  });
+    console.log(`[SSE] A punto de hacer res.write() inicial para: ${missionId}`);
+    res.write(`data: ${JSON.stringify({ type: 'CONNECTED', message: 'SSE Connection Established' })}\n\n`);
 
-  req.on('close', () => {
-    console.log(`[SSE] req.on('close') disparado. Conexión cerrada para: ${missionId}`);
-    unsubscribe();
-    res.end();
-  });
+    const unsubscribe = TelemetryService.subscribe(missionId, (event) => {
+      console.log(`[SSE] A punto de hacer res.write() evento ${event.type} para: ${missionId}`);
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    });
+
+    req.on('close', () => {
+      console.log(`[SSE] req.on('close') disparado. Conexión cerrada para: ${missionId}`);
+      unsubscribe();
+      res.end();
+    });
+  } catch (error: any) {
+    next(error);
+  }
 });
 
 export default router;

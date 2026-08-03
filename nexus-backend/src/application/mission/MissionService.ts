@@ -13,7 +13,7 @@ export class MissionService {
   /**
    * Creates a new Mission, initializes the first Execution, and enqueues the job.
    */
-  async createMission(projectId: string, brief: MissionBrief, plan: ExecutionPlan): Promise<{ mission: Mission, jobId: string }> {
+  async createMission(projectId: string, brief: MissionBrief, plan: ExecutionPlan, requestId?: string): Promise<{ mission: Mission, jobId: string }> {
     const missionId = uuidv4();
     const executionId = uuidv4();
 
@@ -45,6 +45,7 @@ export class MissionService {
     const job = await executionQueue.add('process-video', {
       type: 'PROCESS_VIDEO',
       executionId: executionId, // BullMQ level tracking
+      requestId: requestId,
       data: dto
     });
 
@@ -103,12 +104,12 @@ export class MissionService {
     // 1. Update the execution operational status
     await this.repository.updateExecution(executionId, executionStatus, stage);
 
-    // 2. Hydrate the mission to see if we need to sync state
+    // 2. Fetch the mission directly using Prisma to bypass Zod hydration
     // To do this, we need to know the missionId for this execution
     const execRecord = await prisma.execution.findUnique({ where: { id: executionId }, select: { missionId: true } });
     if (!execRecord) return; // Should not happen
 
-    const mission = await this.repository.findById(execRecord.missionId);
+    const mission = await prisma.mission.findUnique({ where: { id: execRecord.missionId }, select: { id: true, status: true, activeExecutionId: true }});
     if (!mission) return;
 
     // Only sync if this is the active execution
@@ -136,9 +137,10 @@ export class MissionService {
     }
 
     if (newMissionStatus && mission.status !== newMissionStatus) {
-      mission.status = newMissionStatus;
-      mission.updatedAt = new Date();
-      await this.repository.save(mission);
+      await prisma.mission.update({
+        where: { id: mission.id },
+        data: { status: newMissionStatus, updatedAt: new Date() }
+      });
     }
   }
 }

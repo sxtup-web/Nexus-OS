@@ -14,6 +14,6 @@ const connection = new IORedis({
 });
 
 export const executionQueue = new Queue('nexus-executions', { connection });
-export const queueEvents = new QueueEvents('nexus-executions', { connection });
+const queueEvents = new QueueEvents('nexus-executions', { connection });
 
 console.log('BullMQ Queue Initialized');

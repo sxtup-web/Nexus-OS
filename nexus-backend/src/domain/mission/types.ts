@@ -17,28 +17,23 @@ export type PlatformId = 'tiktok' | 'shorts' | 'reels' | 'youtube' | 'unknown';
 export type VideoRatio = '9:16' | '16:9' | '1:1';
 
 /** Agents currently active in the Nexus OS system. */
-export type AgentId = 'Brain' | 'Prep' | 'Worker';
+type AgentId = 'Brain' | 'Prep' | 'Worker';
 
 // ── MissionBrief (user intent) ────────────────────────────────────────────────
 
 /**
  * Represents what the user wants.
  * Contains ONLY user intent fields — no infrastructure, no execution details.
- *
- * Rule (ADR-002): url is NEVER inferred from LLM output.
- * Rule (ADR-003): platform is ALWAYS validated against PLATFORM_CONFIG.
- *
- * Note: No 'status' field in Hitos 1-3 — the mission does not exist in the DB yet.
- * MissionOperationalStatus is added in Hito 4 when the mission is persisted.
+ * 
+ * IMPORTANT: This contract is manually synced with python_shared/nexus_core/dto.py
+ * Any changes here MUST be mirrored in the Python Pydantic model.
  */
 export interface MissionBrief {
   schema_version: '1.0';
-  url: string | null;
-  platform: PlatformId;
+  url: string;
   niche: string;
   count: number;
   duration_sec: number;
-  strategy: string;
 }
 
 // ── ExportProfile (execution detail) ─────────────────────────────────────────
@@ -47,7 +42,7 @@ export interface MissionBrief {
  * Technical export configuration derived from the platform.
  * Independent entity — can evolve without changing MissionBrief.
  */
-export interface ExportProfile {
+interface ExportProfile {
   schema_version: '1.0';
   ratio: VideoRatio;
   codec: 'h264';
@@ -62,7 +57,7 @@ export interface ExportProfile {
  * Independent entity — a future MissionScheduler can swap this without
  * modifying MissionBrief or the ExecutionPlan contract.
  */
-export interface AgentManifest {
+interface AgentManifest {
   schema_version: '1.0';
   agents: AgentId[];
   estimated_compute_sec: number;

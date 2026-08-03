@@ -1,6 +1,6 @@
 import { PlatformId, VideoRatio } from './types';
 
-export interface PlatformSettings {
+interface PlatformSettings {
   ratio: VideoRatio;
 }
 

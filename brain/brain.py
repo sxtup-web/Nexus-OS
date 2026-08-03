@@ -7,7 +7,7 @@ Nuevo: /brief (brief completo de producción) + /hashtags-multi (3 plataformas)
 import sys, os, json, uuid, time, sqlite3, re, hashlib
 from datetime import datetime
 from typing import Optional, List, Dict
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 import uvicorn
 
@@ -19,11 +19,11 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
 TIMEOUT      = int(os.getenv("OLLAMA_TIMEOUT", "120"))
 os.makedirs(SHARED, exist_ok=True)
 
-from nexus_core.utils import log
+from nexus_core.utils import log, request_id_ctx
 
 # ── DATABASE ─────────────────────────────────────────────────────────
 def get_db():
-    c = sqlite3.connect(DB_PATH, timeout=30)
+    c = sqlite3.connect(DB_PATH, timeout=int(os.getenv("DB_TIMEOUT", "30")))
     c.row_factory = sqlite3.Row
     return c
 
@@ -73,7 +73,7 @@ def cache_set(key: str, val: str):
 
 # ── OLLAMA ───────────────────────────────────────────────────────────
 def call_ollama(messages: List[dict], temperature: float = 0.7,
-                use_cache: bool = True, timeout: int = None) -> str:
+                use_cache: bool = True, timeout: int = None, retries: int = 3) -> str:
     import urllib.request
     _t = timeout or TIMEOUT
     prompt_combined = " ".join(m.get("content","") for m in messages)
@@ -85,17 +85,24 @@ def call_ollama(messages: List[dict], temperature: float = 0.7,
         "model": OLLAMA_MODEL, "messages": messages, "stream": False,
         "options": {"temperature": temperature, "num_predict": 600}
     }).encode()
-    try:
-        req = urllib.request.Request(OLLAMA_URL, data=payload,
-                                     headers={"Content-Type":"application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=_t) as resp:
-            data    = json.loads(resp.read().decode())
-            content = data.get("message",{}).get("content","")
-            if use_cache: cache_set(key, content)
-            return content
-    except Exception as e:
-        log(f"Ollama error: {e}", "WARNING")
-        return ""
+    
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(OLLAMA_URL, data=payload,
+                                         headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=_t) as resp:
+                data    = json.loads(resp.read().decode())
+                content = data.get("message",{}).get("content","")
+                if use_cache: cache_set(key, content)
+                return content
+        except Exception as e:
+            last_err = e
+            log(f"Ollama attempt {attempt + 1}/{retries} failed: {e}", "WARNING")
+            time.sleep(1 + attempt)
+            
+    log(f"Ollama failed after {retries} retries. Error: {last_err}", "ERROR")
+    raise RuntimeError(f"Ollama service unavailable: {last_err}")
 
 def parse_json(text: str) -> dict:
     if not text: return {}
@@ -103,9 +110,12 @@ def parse_json(text: str) -> dict:
         idx = text.find(ch)
         if idx != -1:
             try: return json.loads(text[idx:])
-            except: pass
+            except Exception as e:
+                log(f"JSON parsing error at index {idx}: {e}", "WARNING")
     try: return json.loads(text.strip())
-    except: return {}
+    except Exception as e:
+        log(f"Fallback JSON parsing error for text: {text[:100]}: {e}", "ERROR")
+        raise ValueError(f"Failed to parse JSON response: {e}")
 
 # ── AGENTES ─────────────────────────────────────────────────────────
 REGIONS_EN = ["US","GB","AU","CA","IE","NZ"]
@@ -129,7 +139,7 @@ def agent_strategy(niche: str, history_summary: str, avg_score: float,
               f'{{"niche":"{niche}","youtube_query":"{niche} secrets 2026",'
               f'"youtube_region":"{region}","clip_duration":35,"num_clips":3,'
               f'"content_type":"{ct}","confidence":78}}')
-    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.6, timeout=60)
+    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.6, timeout=int(os.getenv("OLLAMA_TIMEOUT", "120")))
     parsed = parse_json(resp)
     return {
         "niche":          parsed.get("niche", niche),
@@ -169,7 +179,7 @@ def agent_script(niche: str, video_title: str, video_views: int,
               f'{{"title_a":"{hook_local}","title_b":"Alt title B","title_c":"Alt title C",'
               f'"hook_text":"{hook_local}","cta":"{CTAS[0]}","description":"Brief desc",'
               f'"optimization_tip":"Strong hook in first 2 seconds"}}')
-    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.75, timeout=60)
+    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.75, timeout=int(os.getenv("OLLAMA_TIMEOUT", "120")))
     parsed = parse_json(resp)
     cta_idx = hash(niche) % len(CTAS)
     return {
@@ -191,7 +201,7 @@ def agent_hashtags_multi(niche: str) -> dict:
               f'{{"tiktok":["#fyp","#viral","#{words[0] if words else niche}","#money","#finance"],'
               f'"instagram":["#{words[0] if words else niche}","#investing","#financialfreedom","#reels","#viral"],'
               f'"shorts":["#{words[0] if words else niche}","#shorts","#youtubeshorts","#money","#trending"]}}')
-    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.6, timeout=45)
+    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.6, timeout=int(os.getenv("OLLAMA_TIMEOUT", "120")))
     parsed = parse_json(resp)
     base_tag = base[0] if base else f"#{niche.replace(' ','')}"
     return {
@@ -214,7 +224,7 @@ def agent_analyze_transcript(text: str, niche: str) -> dict:
               f'{{"viral_moments":[{{"text":"quote","timestamp":5.0,"score":90}}],'
               f'"suggested_hook":"Hook here","suggested_cta":"CTA here",'
               f'"optimization_tip":"Tip here"}}')
-    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.6, timeout=90)
+    resp   = call_ollama([{"role":"user","content":prompt}], temperature=0.6, timeout=int(os.getenv("OLLAMA_TIMEOUT", "120")))
     parsed = parse_json(resp)
     if not parsed or "viral_moments" not in parsed:
         # Fallback heurístico
@@ -344,6 +354,13 @@ class ParseIntentReq(BaseModel):
 # ── APP ──────────────────────────────────────────────────────────────
 app = FastAPI(title="Brain V6 NEXUS PRIME", version="6.0.0")
 
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID", "")
+    request_id_ctx.set(req_id)
+    response = await call_next(request)
+    return response
+
 @app.get("/health")
 def health():
     import shutil as sh
@@ -352,14 +369,17 @@ def health():
     try:
         import urllib.request
         req = urllib.request.Request(OLLAMA_URL.replace("/api/chat","/api/tags"), method="GET")
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=int(os.getenv("HEALTH_TIMEOUT", "5"))) as r:
             ollama_ok = r.status == 200
-    except: pass
+    except Exception as e:
+        log(f"Ollama health check error: {e}", "DEBUG")
     try:
         c   = get_db()
         cnt = c.execute("SELECT COUNT(*) as n FROM clips").fetchone()["n"]
         c.close()
-    except: cnt = 0
+    except Exception as e:
+        log(f"DB health check error: {e}", "DEBUG")
+        cnt = 0
     return {
         "status":"ok","version":"6.0.0","codename":"NEXUS PRIME",
         "ollama_url":OLLAMA_URL,"ollama_model":OLLAMA_MODEL,"ollama_ok":ollama_ok,
@@ -369,7 +389,7 @@ def health():
     }
 
 @app.post("/strategy")
-async def strategy(req: StrategyReq):
+def strategy(req: StrategyReq):
     try:
         from datetime import datetime as dt
         doy  = dt.now().timetuple().tm_yday
@@ -383,7 +403,7 @@ async def strategy(req: StrategyReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/script")
-async def script(req: ScriptReq):
+def script(req: ScriptReq):
     try:
         return agent_script(req.niche, req.video_title, req.video_views, req.content_type)
     except Exception as e:
@@ -391,7 +411,7 @@ async def script(req: ScriptReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/analyze-transcript")
-async def analyze_transcript(req: AnalyzeReq):
+def analyze_transcript(req: AnalyzeReq):
     if not req.text or len(req.text.strip()) < 5:
         raise HTTPException(status_code=400, detail="Texto demasiado corto")
     try:
@@ -404,7 +424,7 @@ async def analyze_transcript(req: AnalyzeReq):
         }
 
 @app.post("/hashtags-multi")
-async def hashtags_multi(req: HashtagsMultiReq):
+def hashtags_multi(req: HashtagsMultiReq):
     """Genera hashtags optimizados para las 3 plataformas en una sola llamada."""
     try:
         return agent_hashtags_multi(req.niche)
@@ -418,7 +438,7 @@ async def hashtags_multi(req: HashtagsMultiReq):
         }
 
 @app.post("/brief")
-async def brief(req: BriefReq):
+def brief(req: BriefReq):
     """Genera el brief de producción completo formateado para Telegram."""
     t0 = time.time()
     try:
@@ -458,7 +478,7 @@ async def brief(req: BriefReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/save-clip")
-async def save_clip(req: SaveClipReq):
+def save_clip(req: SaveClipReq):
     try:
         c = get_db()
         c.execute(
@@ -474,7 +494,7 @@ async def save_clip(req: SaveClipReq):
         return {"status":"error","detail":str(e)}
 
 @app.post("/feedback")
-async def feedback(req: FeedbackReq):
+def feedback(req: FeedbackReq):
     try:
         perf = 100 if req.performance=="viral" else 75 if req.performance=="good" else 50 if req.performance=="average" else 25
         c = get_db()
@@ -486,7 +506,7 @@ async def feedback(req: FeedbackReq):
         return {"status":"error","detail":str(e)}
 
 @app.post("/parse-intent")
-async def parse_intent(req: ParseIntentReq):
+def parse_intent(req: ParseIntentReq):
     if not req.intent or len(req.intent.strip()) < 3:
         return {"status": "clarify", "confidence": 0, "clarification_msg": "Por favor, escribe lo que necesitas."}
     
@@ -567,11 +587,15 @@ def doctor():
     try:
         import urllib.request
         req = urllib.request.Request(OLLAMA_URL.replace("/api/chat","/api/tags"), method="GET")
-        with urllib.request.urlopen(req, timeout=5) as r: checks["ollama"] = "ok"
-    except: checks["ollama"] = "unavailable"
+        with urllib.request.urlopen(req, timeout=int(os.getenv("HEALTH_TIMEOUT", "5"))) as r: checks["ollama"] = "ok"
+    except Exception as e:
+        log(f"Doctor ollama check failed: {e}", "DEBUG")
+        checks["ollama"] = "unavailable"
     try:
         c = get_db(); c.execute("SELECT 1"); c.close(); checks["database"] = "ok"
-    except: checks["database"] = "error"
+    except Exception as e:
+        log(f"Doctor database check failed: {e}", "DEBUG")
+        checks["database"] = "error"
     checks["disk_free_gb"]  = round(disk.free/(1024**3),2)
     checks["shared_exists"] = os.path.exists(SHARED)
     return {"status":"ok" if checks.get("database")=="ok" else "degraded","checks":checks}

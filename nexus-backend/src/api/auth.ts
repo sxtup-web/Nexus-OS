@@ -4,6 +4,9 @@ import jwt from 'jsonwebtoken';
 import { prisma } from '../db/client';
 
 const router = Router();
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+  throw new Error("FATAL ERROR: JWT_SECRET environment variable is missing in production!");
+}
 const JWT_SECRET = process.env.JWT_SECRET || 'nexus-secret-key-for-dev';
 
 // Setup single user (only works if no users exist)

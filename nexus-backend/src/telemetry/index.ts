@@ -6,9 +6,9 @@ const redisPort = parseInt(process.env.REDIS_PORT || '6379');
 
 const pubClient = new IORedis({ host: redisHost, port: redisPort, maxRetriesPerRequest: null });
 
-export type WorkflowEventType = 'SNAPSHOT' | 'STAGE_CHANGE' | 'PROGRESS' | 'LOG_MESSAGE' | 'WARN' | 'ERROR' | 'METRIC_UPDATE' | 'COMPLETE';
+type WorkflowEventType = 'SNAPSHOT' | 'STAGE_CHANGE' | 'PROGRESS' | 'LOG_MESSAGE' | 'WARN' | 'ERROR' | 'METRIC_UPDATE' | 'COMPLETE';
 
-export interface WorkflowEventPayload {
+interface WorkflowEventPayload {
   type: WorkflowEventType;
   version: string;
   timestamp: string;
@@ -17,6 +17,7 @@ export interface WorkflowEventPayload {
   message?: string;
   level?: 'INFO' | 'WARN' | 'ERROR';
   data?: any;
+  requestId?: string;
 }
 
 export class TelemetryService {
@@ -116,6 +117,25 @@ export class TelemetryService {
       }
     } catch (err) {
       console.error(`[Telemetry] Error updating metric for ${stage}`, err);
+    }
+  }
+
+  /**
+   * Temporary map for tracking requestId by missionId for SSE observability
+   */
+  static async setMissionRequestId(missionId: string, requestId: string) {
+    try {
+      await pubClient.setex(`telemetry:reqmap:${missionId}`, 3600, requestId);
+    } catch (err) {
+      console.error(`[Telemetry] Failed to set req mapping for ${missionId}`);
+    }
+  }
+
+  static async getMissionRequestId(missionId: string): Promise<string | null> {
+    try {
+      return await pubClient.get(`telemetry:reqmap:${missionId}`);
+    } catch (err) {
+      return null;
     }
   }
 }

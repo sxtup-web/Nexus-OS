@@ -1,11 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Send, Zap, Film, AudioWaveform, Loader, PlayCircle } from 'lucide-react';
+import { Send, Zap, Film, AudioWaveform, Loader, PlayCircle, AlertTriangle } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { IntentExtractor, RegexIntentExtractor, MissionDraft } from '../lib/intent';
+interface MissionDraft {
+  url?: string;
+  count?: number;
+  duration?: number;
+  niche?: string;
+  isConfirmed?: boolean;
+}
 import ActiveMissionWidget from '../components/ActiveMissionWidget';
 
 const API = '/api';
-const intentExtractor: IntentExtractor = new RegexIntentExtractor(); 
 
 type Message = {
   id: string;
@@ -19,7 +24,8 @@ export default function Workspace() {
   const [inputValue, setInputValue] = useState('');
   
   // State Machine & Memory
-  const [stage, setStage] = useState<'idle' | 'conversing' | 'processing' | 'completed'>('idle');
+  const [stage, setStage] = useState<'idle' | 'conversing' | 'processing' | 'completed' | 'failed'>('idle');
+  const [errorMessage, setErrorMessage] = useState<string>('');
   const [messages, setMessages] = useState<Message[]>([]);
   const [missionDraft, setMissionDraft] = useState<MissionDraft>({});
   
@@ -32,20 +38,16 @@ export default function Workspace() {
   const handleMissionComplete = useCallback(() => {
     setStage('completed');
     setMissionDraft({}); // Clear draft for next mission
-    setActiveWorkflowId(null);
-    // Using a setTimeout to ensure it doesn't use stale closure state for some things,
-    // though saveNexusMessage uses state updaters correctly for setMessages.
-    // However, it relies on conversationIdParam from closure.
-    // If conversationIdParam is stable, it's fine. We'll disable the linter warning.
+    // We intentionally keep activeWorkflowId so the Curator link works
     // eslint-disable-next-line react-hooks/exhaustive-deps
     saveNexusMessage("¡Misión completada! He generado los clips con alto potencial.");
   }, [conversationIdParam]);
 
   const handleMissionFail = useCallback((err: string) => {
-    setStage('completed');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    saveNexusMessage(`Error durante el procesamiento: ${err}`);
-  }, [conversationIdParam]);
+    saveNexusMessage(`Misión fallida: ${err}`);
+    setErrorMessage(err);
+    setStage('failed');
+  }, [saveNexusMessage]);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -63,10 +65,8 @@ export default function Workspace() {
       }
 
       try {
-        const token = localStorage.getItem('token');
-        const res = await fetch(`${API}/conversations/${conversationIdParam}`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
+        
+        const res = await fetch(`${API}/conversations/${conversationIdParam}`);
         if (res.ok) {
           const data = await res.json();
           setMessages(data.messages || []);
@@ -79,13 +79,23 @@ export default function Workspace() {
              } else if (activeMission.status === 'COMPLETED') {
                 setStage('completed');
                 setActiveWorkflowId(activeMission.id);
+             } else if (activeMission.status === 'FAILED') {
+                setStage('failed');
+                setActiveWorkflowId(activeMission.id);
+                setErrorMessage(activeMission.logs?.error || 'Misión fallida anteriormente.');
+             } else {
+                setStage('conversing');
              }
           } else {
              setStage('conversing');
           }
+        } else {
+          console.error('[API Error] failed to load conversation', res.status);
+          setStage('conversing');
         }
       } catch (e) {
         console.error(e);
+        setStage('conversing');
       }
     }
     loadConversation();
@@ -101,7 +111,7 @@ export default function Workspace() {
     let projects = [];
     try {
       const res = await fetch(`${API}/projects`, {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+        
       });
       if (res.ok) {
         projects = await res.json();
@@ -121,7 +131,7 @@ export default function Workspace() {
     let workspaceId = null;
     try {
       const wRes = await fetch(`${API}/workspaces`, {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` }
+        
       });
       let workspaces = [];
       if (wRes.ok) {
@@ -137,7 +147,7 @@ export default function Workspace() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
+            
           },
           body: JSON.stringify({ name: 'Default Workspace' })
         });
@@ -163,7 +173,7 @@ export default function Workspace() {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
+          
         },
         body: JSON.stringify({ name: 'Conversational Workspace', workspaceId })
       });
@@ -194,7 +204,7 @@ export default function Workspace() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
+            
           },
           body: JSON.stringify({ title: text.substring(0, 30) + '...' })
         });
@@ -208,7 +218,7 @@ export default function Workspace() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
+          
         },
         body: JSON.stringify({ sender: 'user', content: text })
       });
@@ -229,11 +239,38 @@ export default function Workspace() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
+          
         },
         body: JSON.stringify({ sender: 'nexus', content: text })
       });
       setMessages(prev => [...prev, { id: Date.now().toString(), sender: 'nexus', content: text }]);
+    }
+  }
+
+  async function extractIntentFromAPI(text: string, currentDraft: MissionDraft) {
+    try {
+      const res = await fetch(`${API}/chat/intent`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          
+        },
+        body: JSON.stringify({ text, draft: currentDraft })
+      });
+      const data = await res.json();
+      
+      return {
+        draft: { ...currentDraft, ...data.parsed_fields },
+        missingFields: data.missing_fields || [],
+        clarificationMessage: data.clarification_msg || (data.parse_result === 'error' ? data.error : undefined)
+      };
+    } catch (e) {
+      console.error(e);
+      return {
+        draft: currentDraft,
+        missingFields: [],
+        clarificationMessage: "Error conectando con el motor de análisis de Nexus."
+      };
     }
   }
 
@@ -258,7 +295,7 @@ export default function Workspace() {
       if (text.toLowerCase() === 'sí' || text.toLowerCase() === 'si' || text.toLowerCase() === 'ok' || text.toLowerCase() === 'comenzar' || text.toLowerCase() === 'confirmo') {
         launchMission(missionDraft, convId);
       } else {
-        const extraction = intentExtractor.extract(text, missionDraft);
+        const extraction = await extractIntentFromAPI(text, missionDraft);
         const { draft, missingFields, clarificationMessage } = extraction;
         setMissionDraft({...draft, isConfirmed: false});
         processDraftResponse(extraction, convId);
@@ -266,14 +303,11 @@ export default function Workspace() {
       return;
     }
 
-    const extraction = intentExtractor.extract(text, missionDraft);
+    const extraction = await extractIntentFromAPI(text, missionDraft);
     const { draft } = extraction;
     
     setMissionDraft(draft);
-
-    setTimeout(() => {
-      processDraftResponse(extraction, convId);
-    }, 500);
+    processDraftResponse(extraction, convId);
   }
 
   function processDraftResponse(extraction: any, convId: string) {
@@ -332,15 +366,28 @@ export default function Workspace() {
           }
       };
 
-      console.log('[3] POST /api/missions (llamada a punto de ejecutarse)');
+      const requestId = crypto.randomUUID();
+      const t0 = Date.now();
+      
+      const debugTransport = localStorage.getItem('DEBUG_TRANSPORT') === 'true';
+      if (debugTransport) {
+        console.log(JSON.stringify({ timestamp: new Date().toISOString(), requestId, event: 'POST_MISSIONS_START' }));
+      }
+
+      console.log(`[3] POST /api/missions (llamada a punto de ejecutarse) [reqId: ${requestId}]`);
       const res = await fetch(`${API}/missions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
+          
+          'X-Request-ID': requestId
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(payload)
       });
+      
+      if (debugTransport) {
+        console.log(JSON.stringify({ timestamp: new Date().toISOString(), requestId, event: 'POST_MISSIONS_END', durationMs: Date.now() - t0, httpCode: res.status }));
+      }
 
       console.log('[4] respuesta recibida. res.ok:', res.ok, 'status:', res.status);
 
@@ -351,7 +398,8 @@ export default function Workspace() {
       setActiveWorkflowId(data.mission.id); 
     } catch (err: any) {
       saveNexusMessage(`Error lanzando la misión: ${err.message}`, convId);
-      setStage('completed');
+      setErrorMessage(err.message);
+      setStage('failed');
     }
   }
 
@@ -364,9 +412,9 @@ export default function Workspace() {
 
   function handlePromptClick(promptType: string) {
     let text = "";
-    if (promptType === 'motivational') text = "Quiero sacar 3 clips motivacionales de este video: https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-    if (promptType === 'viral') text = "Encuentra momentos virales de unos 45 segundos aquí: https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-    if (promptType === 'teaser') text = "Haz 1 teaser de 60s estilo podcast de esta URL: https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    if (promptType === 'motivational') text = "Quiero sacar 3 clips motivacionales de este video: https://www.youtube.com/watch?v=LEX-1234567";
+    if (promptType === 'viral') text = "Encuentra momentos virales de unos 45 segundos aquí: https://www.youtube.com/watch?v=LEX-1234567";
+    if (promptType === 'teaser') text = "Haz 1 teaser de 60s estilo podcast de esta URL: https://www.youtube.com/watch?v=LEX-1234567";
     
     setInputValue(text);
   }
@@ -428,6 +476,12 @@ export default function Workspace() {
                missionId={activeWorkflowId} 
                onComplete={handleMissionComplete}
                onFail={handleMissionFail}
+               onCancel={() => {
+                 setStage('conversing');
+                 setActiveWorkflowId(null);
+                 setMissionDraft({});
+                 saveNexusMessage("Misión cancelada.");
+               }}
              />
           )}
 
@@ -446,6 +500,37 @@ export default function Workspace() {
                   </p>
                   <button className="btn-primary" onClick={() => navigate(`/curator?workflowId=${activeWorkflowId}`)}>
                     Abrir Curator Studio
+                  </button>
+               </div>
+            </div>
+          )}
+
+          {stage === 'failed' && activeWorkflowId && (
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '16px' }}>
+               <div style={{ width: '36px', height: '36px', borderRadius: '50%', background: 'var(--danger)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, boxShadow: '0 0 10px rgba(255, 82, 82, 0.5)' }}>
+                  <span style={{ color: '#fff', fontWeight: 'bold', fontSize: '1rem' }}>!</span>
+               </div>
+               <div style={{ background: 'rgba(255, 82, 82, 0.05)', border: '1px solid var(--danger)', padding: '16px', borderRadius: '12px', marginTop: '8px', maxWidth: '75%' }}>
+                  <div style={{ fontSize: '1.1rem', fontWeight: 'bold', color: 'var(--danger)', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <AlertTriangle size={20} /> 
+                    Misión Fallida
+                  </div>
+                  <p style={{ color: 'var(--text-secondary)', lineHeight: '1.5', margin: '0 0 16px 0' }}>
+                    Nexus encontró un error procesando el video: {errorMessage}
+                  </p>
+                  <button 
+                    className="btn-primary" 
+                    onClick={async () => {
+                      setStage('processing');
+                      setErrorMessage('');
+                      try {
+                        await fetch(`${API}/missions/${activeWorkflowId}/retry`, { method: 'POST' });
+                      } catch (e) {
+                        console.error(e);
+                      }
+                    }}
+                  >
+                    Reintentar Misión
                   </button>
                </div>
             </div>

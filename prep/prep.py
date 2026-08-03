@@ -7,7 +7,7 @@ No edición visual. Solo audio profesional.
 import sys, os, json, uuid, time, glob, shutil, subprocess
 from datetime import datetime
 from typing import Optional, List
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 import uvicorn
 
@@ -16,7 +16,11 @@ SHARED     = "/shared"
 PREPPED    = f"{SHARED}/prepped"
 os.makedirs(PREPPED, exist_ok=True)
 
-from nexus_core.utils import log, detect_encoder, enc_params, ENC
+from nexus_core.utils import log, detect_encoder, enc_params, ENC, request_id_ctx
+
+TIMEOUT_PROBE = int(os.getenv("TIMEOUT_PROBE", "30"))
+TIMEOUT_FFMPEG = int(os.getenv("TIMEOUT_FFMPEG", "300"))
+
 log(f"Prep V2 CLEAN iniciando | encoder: {ENC}")
 
 def get_video_info(path: str) -> dict:
@@ -24,7 +28,7 @@ def get_video_info(path: str) -> dict:
         r = subprocess.run(
             ["ffprobe","-v","quiet","-print_format","json",
              "-show_format","-show_streams",path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=TIMEOUT_PROBE)
         d  = json.loads(r.stdout)
         vs = next((s for s in d.get("streams",[]) if s.get("codec_type")=="video"), {})
         return {
@@ -33,7 +37,8 @@ def get_video_info(path: str) -> dict:
             "height":     int(vs.get("height",1920)),
             "size_bytes": int(d["format"].get("size",0))
         }
-    except:
+    except Exception as e:
+        log(f"ffprobe error for {path}: {e}", "WARNING")
         return {"duration":0,"width":1080,"height":1920,"size_bytes":0}
 
 
@@ -51,6 +56,24 @@ class PrepReq(BaseModel):
 
 class CleanupReq(BaseModel):
     max_age_days: Optional[int] = 2
+
+# ── VERIFICACIÓN DE SALIDA (FFPROBE) ─────────────────────────────────
+def is_valid_video(path: str) -> bool:
+    cmd = [
+        "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path
+    ]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=TIMEOUT_PROBE)
+        if r.returncode != 0:
+            return False
+        data = json.loads(r.stdout)
+        streams = data.get("streams", [])
+        has_video = any(s.get("codec_type") == "video" for s in streams)
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+        return has_video and has_audio
+    except Exception as e:
+        log(f"is_valid_video error: {e}", "DEBUG")
+        return False
 
 def prep_clip(req: PrepReq) -> dict:
     if not os.path.exists(req.clip_path):
@@ -93,11 +116,11 @@ def prep_clip(req: PrepReq) -> dict:
 
     t0 = time.time()
     r  = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        text=True, timeout=300)
+                        text=True, timeout=TIMEOUT_FFMPEG)
     elapsed = round(time.time()-t0, 2)
 
-    if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 1000:
-        log(f"Prep ffmpeg error: {r.stderr[-200:]}", "WARNING")
+    if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 1000 or not is_valid_video(out_path):
+        log(f"Prep ffmpeg error or invalid video. Fallback to original.", "WARNING")
         # Fallback: copiar original
         shutil.copy2(req.clip_path, out_path)
         log("Fallback: clip original copiado")
@@ -128,6 +151,13 @@ def prep_clip(req: PrepReq) -> dict:
 
 app = FastAPI(title="Prep V2 CLEAN", version="2.0.0")
 
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID", "")
+    request_id_ctx.set(req_id)
+    response = await call_next(request)
+    return response
+
 @app.get("/health")
 def health():
     disk = shutil.disk_usage(SHARED) if os.path.exists(SHARED) else shutil.disk_usage("/")
@@ -143,7 +173,7 @@ def health():
     }
 
 @app.post("/edit")
-async def edit(req: PrepReq):
+def edit(req: PrepReq):
     """Endpoint /edit mantenido para compatibilidad con workflow."""
     try:
         return prep_clip(req)
@@ -154,17 +184,18 @@ async def edit(req: PrepReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/smart-edit")
-async def smart_edit(req: PrepReq):
+def smart_edit(req: PrepReq):
     """Alias de /edit para compatibilidad con workflow V20/V21."""
     try:
         return prep_clip(req)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
+        log(f"smart-edit error: {e}", "ERROR")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/cleanup")
-async def cleanup(req: CleanupReq = CleanupReq()):
+def cleanup(req: CleanupReq = CleanupReq()):
     cutoff = time.time() - (req.max_age_days or 2) * 86400
     deleted = 0; freed = 0
     for item in glob.glob(f"{PREPPED}/*"):
@@ -174,7 +205,8 @@ async def cleanup(req: CleanupReq = CleanupReq()):
                 if os.path.isfile(item): os.remove(item)
                 else: shutil.rmtree(item)
                 deleted += 1
-        except: pass
+        except Exception as e:
+            log(f"Cleanup error on {item}: {e}", "ERROR")
     return {"status":"ok","deleted":deleted,"freed_mb":round(freed/(1024*1024),2)}
 
 @app.get("/stats")
